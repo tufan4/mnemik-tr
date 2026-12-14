@@ -1,0 +1,490 @@
+"""SQLite FTS5 local storage for memories, decisions, and indexed conversation history."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .textnorm import build_fts_query, normalize_for_index
+from .vault import rebuild_dashboard, write_memory_to_vault
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 3000;
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'note',          -- rule | decision | fix | project | note
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',            -- JSON array
+    project TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',      -- active | superseded | archived
+    supersedes TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    verified_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    id UNINDEXED,
+    title,
+    body,
+    tags,
+    project,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS history_items (
+    id TEXT PRIMARY KEY,
+    source_client TEXT NOT NULL,                -- antigravity | antigravity_archive | codex | project_doc
+    source_root TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL,
+    full_path TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    content_hash TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+    id UNINDEXED,
+    title,
+    workspace,
+    body,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class BrainStore:
+    """Thread/process-safe local SQLite FTS5 store with zero external dependencies."""
+
+    def __init__(self, db_path: Path, notes_dir: Path | None = None, vault_dir: Path | None = None) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.notes_dir = Path(notes_dir) if notes_dir else (self.db_path.parent / "notes")
+        self.notes_dir.mkdir(parents=True, exist_ok=True)
+        self.vault_dir = Path(vault_dir) if vault_dir else (self.db_path.parent / "vault")
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        con = sqlite3.connect(str(self.db_path), timeout=5.0)
+        con.row_factory = sqlite3.Row
+        try:
+            yield con
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def _init_db(self) -> None:
+        with self._connect() as con:
+            con.executescript(SCHEMA_SQL)
+
+    def _write_markdown_mirror(self, rec: dict[str, Any]) -> None:
+        """Keep a clean human-readable Markdown mirror of every saved memory/decision."""
+        kind_dir = self.notes_dir / rec["kind"]
+        kind_dir.mkdir(parents=True, exist_ok=True)
+        md_path = kind_dir / f"{rec['id']}.md"
+        tags = ", ".join(rec["tags"]) if isinstance(rec["tags"], list) else str(rec["tags"])
+        front = [
+            "---",
+            f"id: {rec['id']}",
+            f"kind: {rec['kind']}",
+            f"title: {rec['title']}",
+            f"project: {rec['project']}",
+            f"status: {rec['status']}",
+            f"tags: [{tags}]",
+            f"supersedes: {rec['supersedes']}",
+            f"updated_at: {rec['updated_at']}",
+            f"verified_at: {rec['verified_at']}",
+            "---",
+            "",
+            f"# {rec['title']}",
+            "",
+            rec["body"].strip(),
+            "",
+        ]
+        md_path.write_text("\n".join(front), encoding="utf-8")
+
+    def save_memory(
+        self,
+        title: str,
+        body: str,
+        *,
+        kind: str = "note",
+        tags: list[str] | None = None,
+        project: str = "",
+        supersedes: str = "",
+        source: str = "",
+        record_id: str | None = None,
+        mirror_to_vault: bool = True,
+    ) -> dict[str, Any]:
+        """Save or update a structured memory and optionally retire a superseded record."""
+        kind_clean = kind.strip().lower()
+        if kind_clean not in {"rule", "decision", "fix", "project", "note"}:
+            kind_clean = "note"
+        now = utc_now()
+        tags_list = [t.strip() for t in (tags or []) if t and t.strip()]
+        if not record_id:
+            digest = hashlib.sha1(f"{kind_clean}:{title}:{time.time_ns()}".encode("utf-8")).hexdigest()[:10]
+            record_id = f"{kind_clean}-{digest}"
+
+        with self._connect() as con:
+            existing = con.execute("SELECT created_at FROM memories WHERE id = ?", (record_id,)).fetchone()
+            created_at = existing["created_at"] if existing else now
+
+            con.execute(
+                """
+                INSERT INTO memories (id, kind, title, body, tags, project, status, supersedes, source, created_at, updated_at, verified_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind=excluded.kind,
+                    title=excluded.title,
+                    body=excluded.body,
+                    tags=excluded.tags,
+                    project=excluded.project,
+                    status='active',
+                    supersedes=excluded.supersedes,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at,
+                    verified_at=excluded.verified_at
+                """,
+                (
+                    record_id,
+                    kind_clean,
+                    title.strip(),
+                    body.strip(),
+                    json.dumps(tags_list, ensure_ascii=False),
+                    project.strip(),
+                    supersedes.strip(),
+                    source.strip(),
+                    created_at,
+                    now,
+                    now,
+                ),
+            )
+            con.execute("DELETE FROM memories_fts WHERE id = ?", (record_id,))
+            con.execute(
+                "INSERT INTO memories_fts (id, title, body, tags, project) VALUES (?, ?, ?, ?, ?)",
+                (
+                    record_id,
+                    normalize_for_index(title),
+                    normalize_for_index(body),
+                    normalize_for_index(" ".join(tags_list)),
+                    normalize_for_index(project),
+                ),
+            )
+
+            retired: list[str] = []
+            if supersedes.strip():
+                sup_id = supersedes.strip()
+                cur = con.execute(
+                    "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND status = 'active'",
+                    (now, sup_id),
+                )
+                if cur.rowcount:
+                    retired.append(sup_id)
+                    row = con.execute("SELECT * FROM memories WHERE id = ?", (sup_id,)).fetchone()
+                    if row:
+                        retired_rec = self._row_to_memory(row)
+                        self._write_markdown_mirror(retired_rec)
+                        if mirror_to_vault:
+                            write_memory_to_vault(self.vault_dir, retired_rec)
+
+        rec = {
+            "id": record_id,
+            "kind": kind_clean,
+            "title": title.strip(),
+            "body": body.strip(),
+            "tags": tags_list,
+            "project": project.strip(),
+            "status": "active",
+            "supersedes": supersedes.strip(),
+            "source": source.strip(),
+            "created_at": created_at,
+            "updated_at": now,
+            "verified_at": now,
+            "retired": retired,
+        }
+        self._write_markdown_mirror(rec)
+        if mirror_to_vault:
+            write_memory_to_vault(self.vault_dir, rec)
+            rebuild_dashboard(self, self.vault_dir)
+        return rec
+
+    def get_memory(self, record_id: str) -> dict[str, Any] | None:
+        with self._connect() as con:
+            row = con.execute("SELECT * FROM memories WHERE id = ?", (record_id,)).fetchone()
+            return self._row_to_memory(row) if row else None
+
+    def list_memories(self, *, status: str = "active", limit: int = 200) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 1000))
+        with self._connect() as con:
+            if status:
+                rows = con.execute(
+                    "SELECT * FROM memories WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def get_vault_hashes(self) -> dict[str, str]:
+        with self._connect() as con:
+            row = con.execute("SELECT value FROM sync_meta WHERE key = 'vault_hashes'").fetchone()
+            if not row:
+                return {}
+            try:
+                parsed = json.loads(row["value"])
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+
+    def set_vault_hashes(self, hashes: dict[str, str]) -> None:
+        self.set_meta("vault_hashes", json.dumps(hashes, ensure_ascii=False))
+
+    def _row_to_memory(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "kind": row["kind"],
+            "title": row["title"],
+            "body": row["body"],
+            "tags": json.loads(row["tags"] or "[]"),
+            "project": row["project"],
+            "status": row["status"],
+            "supersedes": row["supersedes"],
+            "source": row["source"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "verified_at": row["verified_at"],
+        }
+
+    def search_memories(
+        self,
+        query: str,
+        *,
+        kind: str = "",
+        project: str = "",
+        include_retired: bool = False,
+        limit: int = 8,
+        budget_chars: int = 4000,
+    ) -> list[dict[str, Any]]:
+        """BM25-ranked search over curated memories, excluding retired records by default."""
+        limit = max(1, min(limit, 25))
+        fts_q = build_fts_query(query)
+        params: list[Any] = []
+        where_clauses = []
+        if not include_retired:
+            where_clauses.append("m.status = 'active'")
+        if kind.strip():
+            where_clauses.append("m.kind = ?")
+            params.append(kind.strip().lower())
+        if project.strip():
+            where_clauses.append("LOWER(m.project) = LOWER(?)")
+            params.append(project.strip())
+
+        where_sql = (" AND " + " AND ".join(where_clauses)) if where_clauses else ""
+
+        with self._connect() as con:
+            if not fts_q:
+                sql = f"SELECT m.* FROM memories m WHERE 1=1 {where_sql} ORDER BY m.updated_at DESC LIMIT ?"
+                rows = con.execute(sql, [*params, limit]).fetchall()
+            else:
+                sql = f"""
+                    SELECT m.*, bm25(memories_fts, 4.0, 1.5, 2.0, 2.5) AS rank
+                    FROM memories_fts f
+                    JOIN memories m ON m.id = f.id
+                    WHERE memories_fts MATCH ? {where_sql}
+                    ORDER BY rank ASC, m.updated_at DESC
+                    LIMIT ?
+                """
+                rows = con.execute(sql, [fts_q, *params, limit]).fetchall()
+
+        results: list[dict[str, Any]] = []
+        used = 0
+        for row in rows:
+            item = self._row_to_memory(row)
+            body = item["body"]
+            if used + len(body) > budget_chars and results:
+                break
+            if len(body) > budget_chars:
+                item["body"] = body[: max(200, budget_chars - 20)] + "... [truncated]"
+            used += len(item["title"]) + len(item["body"])
+            results.append(item)
+        return results
+
+    def upsert_history_item(
+        self,
+        *,
+        item_id: str,
+        source_client: str,
+        source_root: str,
+        conversation_id: str,
+        title: str,
+        workspace: str,
+        body: str,
+        full_path: str,
+        updated_at: str,
+    ) -> bool:
+        """Incrementally upsert an indexed history item; returns True if inserted/updated."""
+        body_clean = body.strip()
+        snippet = body_clean[:1200]
+        content_hash = hashlib.sha1(f"{title}\n{workspace}\n{body_clean[:20000]}".encode("utf-8", errors="ignore")).hexdigest()
+
+        with self._connect() as con:
+            row = con.execute("SELECT content_hash FROM history_items WHERE id = ?", (item_id,)).fetchone()
+            if row and row["content_hash"] == content_hash:
+                return False
+
+            con.execute(
+                """
+                INSERT INTO history_items (id, source_client, source_root, conversation_id, title, workspace, snippet, full_path, updated_at, content_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    source_client=excluded.source_client,
+                    source_root=excluded.source_root,
+                    conversation_id=excluded.conversation_id,
+                    title=excluded.title,
+                    workspace=excluded.workspace,
+                    snippet=excluded.snippet,
+                    full_path=excluded.full_path,
+                    updated_at=excluded.updated_at,
+                    content_hash=excluded.content_hash
+                """,
+                (
+                    item_id,
+                    source_client,
+                    source_root,
+                    conversation_id,
+                    title.strip()[:300],
+                    workspace.strip()[:300],
+                    snippet,
+                    full_path,
+                    updated_at,
+                    content_hash,
+                ),
+            )
+            con.execute("DELETE FROM history_fts WHERE id = ?", (item_id,))
+            con.execute(
+                "INSERT INTO history_fts (id, title, workspace, body) VALUES (?, ?, ?, ?)",
+                (
+                    item_id,
+                    normalize_for_index(title[:300]),
+                    normalize_for_index(workspace[:300]),
+                    normalize_for_index(body_clean[:30000]),
+                ),
+            )
+            return True
+
+    def search_history(
+        self,
+        query: str,
+        *,
+        source_client: str = "",
+        limit: int = 8,
+        budget_chars: int = 4500,
+    ) -> list[dict[str, Any]]:
+        """Search indexed Antigravity (active + archived), Codex, and project docs."""
+        limit = max(1, min(limit, 25))
+        fts_q = build_fts_query(query)
+        params: list[Any] = []
+        where_sql = ""
+        if source_client.strip():
+            where_sql = " AND h.source_client = ?"
+            params.append(source_client.strip())
+
+        with self._connect() as con:
+            if not fts_q:
+                rows = con.execute(
+                    f"SELECT h.* FROM history_items h WHERE 1=1 {where_sql} ORDER BY h.updated_at DESC LIMIT ?",
+                    [*params, limit],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    f"""
+                    SELECT h.*, bm25(history_fts, 4.0, 2.0, 1.0) AS rank
+                    FROM history_fts f
+                    JOIN history_items h ON h.id = f.id
+                    WHERE history_fts MATCH ? {where_sql}
+                    ORDER BY rank ASC, h.updated_at DESC
+                    LIMIT ?
+                    """,
+                    [fts_q, *params, limit],
+                ).fetchall()
+
+        results: list[dict[str, Any]] = []
+        used = 0
+        for row in rows:
+            snippet = row["snippet"] or ""
+            if used + len(snippet) > budget_chars and results:
+                break
+            if len(snippet) > 900:
+                snippet = snippet[:900] + "..."
+            used += len(row["title"]) + len(snippet)
+            results.append({
+                "id": row["id"],
+                "source_client": row["source_client"],
+                "conversation_id": row["conversation_id"],
+                "title": row["title"],
+                "workspace": row["workspace"],
+                "updated_at": row["updated_at"],
+                "full_path": row["full_path"],
+                "snippet": snippet,
+            })
+        return results
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def stats(self) -> dict[str, Any]:
+        with self._connect() as con:
+            mem_active = con.execute("SELECT COUNT(*) FROM memories WHERE status='active'").fetchone()[0]
+            mem_retired = con.execute("SELECT COUNT(*) FROM memories WHERE status!='active'").fetchone()[0]
+            hist_rows = con.execute(
+                "SELECT source_client, COUNT(*) as c FROM history_items GROUP BY source_client"
+            ).fetchall()
+            last_sync = con.execute("SELECT value FROM sync_meta WHERE key='last_sync'").fetchone()
+            rules_chars = con.execute(
+                "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM memories WHERE kind='rule' AND status='active'"
+            ).fetchone()[0]
+        return {
+            "db_path": str(self.db_path),
+            "vault_dir": str(self.vault_dir),
+            "db_size_kb": round(self.db_path.stat().st_size / 1024, 1) if self.db_path.exists() else 0,
+            "active_memories": mem_active,
+            "retired_memories": mem_retired,
+            "active_rules_chars": rules_chars,
+            "history_by_source": {r["source_client"]: r["c"] for r in hist_rows},
+            "last_sync": last_sync["value"] if last_sync else None,
+        }
