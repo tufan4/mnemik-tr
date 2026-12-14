@@ -414,6 +414,8 @@ def sync_vault_to_store(store: BrainStore, vault_dir: Path) -> dict[str, int]:
         meta, raw_body = _parse_frontmatter(raw)
         if meta.get("mnemik_generated") or meta.get("omnibrain_generated"):
             continue
+        if str(meta.get("status") or "active").strip().lower() != "active":
+            continue
 
         title = str(meta.get("title") or "").strip()
         if not title:
