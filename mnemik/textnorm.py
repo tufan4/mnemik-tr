@@ -28,9 +28,9 @@ _TR_SUFFIXES = (
     "lariniz", "leriniz", "larina", "lerine", "larini", "lerini",
     "lardan", "lerden", "larda", "lerde", "larin", "lerin",
     "lari", "leri", "lar", "ler",
-    "ndan", "nden", "ndan", "daki", "deki", "taki", "teki",
-    "dan", "den", "tan", "ten", "nin", "nin", "nun", "nun",
-    "yla", "yle", "imiz", "imiz", "umuz", "iniz", "unuz",
+    "ndan", "nden", "daki", "deki", "taki", "teki",
+    "dan", "den", "tan", "ten", "nin", "nun",
+    "yla", "yle", "imiz", "umuz", "iniz", "unuz",
     "lik", "luk", "ci", "cu", "da", "de", "ta", "te",
     "na", "ne", "ni", "nu", "ya", "ye", "yi", "yu",
     "in", "un", "im", "um", "si", "su",
@@ -57,7 +57,6 @@ def stem_token(tok: str) -> str:
     for suf in _TR_SUFFIXES:
         if tok.endswith(suf) and len(tok) - len(suf) >= 3:
             stem = tok[: -len(suf)]
-            # Reverse common p/b and k/g consonant softening
             if stem.endswith("g") and len(stem) >= 4:
                 return stem[:-1] + "k"
             return stem
@@ -94,7 +93,6 @@ def build_fts_query(query: str, operator: str = "OR") -> str:
         for candidate in (clean, stem_token(clean)):
             if len(candidate) >= 2 and candidate not in seen:
                 seen.add(candidate)
-                # Prefix match for stems >= 4 chars gives great recall without bloat
                 escaped = candidate.replace('"', "")
                 if len(escaped) >= 4 and escaped.isalnum():
                     terms.append(f'"{escaped}"*')
@@ -104,7 +102,7 @@ def build_fts_query(query: str, operator: str = "OR") -> str:
             break
 
     if not terms:
-        fallback = re.sub(r'[^a-z0-9]+', " ", folded).strip()
+        fallback = re.sub(r"[^a-z0-9]+", " ", folded).strip()
         if not fallback:
             return ""
         return f'"{fallback}"'

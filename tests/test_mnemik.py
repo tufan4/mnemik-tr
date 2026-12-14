@@ -1,4 +1,4 @@
-"""Unit and integration tests for OmniBrain."""
+"""Unit and integration tests for Mnemik."""
 
 from __future__ import annotations
 
@@ -8,31 +8,35 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from omnibrain.config import BrainConfig
-from omnibrain.hooks import handle_pre_invocation, handle_stop
-from omnibrain.indexer import index_antigravity_root, index_codex_root, index_project_roots
-from omnibrain.installer import (
+from mnemik.config import BrainConfig
+from mnemik.hooks import handle_pre_invocation, handle_stop
+from mnemik.indexer import index_antigravity_root, index_codex_root, index_project_roots
+from mnemik.installer import (
     install_antigravity,
     install_antigravity_hooks,
+    install_claude,
     install_codex,
-    install_global_memory_rule,
+    install_memory_rule,
     uninstall_antigravity,
     uninstall_antigravity_hooks,
+    uninstall_claude,
     uninstall_codex,
+    uninstall_memory_rule,
 )
-from omnibrain.mcp_server import OmniBrainMCPServer
-from omnibrain.store import BrainStore
-from omnibrain.textnorm import build_fts_query, fold_tr, stem_token
-from omnibrain.vault import (
+from mnemik.mcp_server import MnemikMCPServer
+from mnemik.store import BrainStore
+from mnemik.textnorm import build_fts_query, fold_tr, stem_token
+from mnemik.vault import (
     DASHBOARD_NAME,
     INBOX_FOLDER,
     export_all_memories_to_vault,
+    is_vault_registered,
     register_obsidian_vault,
     sync_vault_to_store,
 )
 
 
-class OmniBrainTests(unittest.TestCase):
+class MnemikTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -50,17 +54,17 @@ class OmniBrainTests(unittest.TestCase):
         self.assertIn("hafiza", q)
         self.assertIn("not", q)
 
-    def test_memory_save_search_and_supersedes(self) -> None:
+    def test_memory_save_search_supersedes_and_archive(self) -> None:
         old = self.store.save_memory(
-            title="Deploy hedefi",
-            body="Uygulama Vercel üzerinde çalışıyor.",
+            title="Deploy target",
+            body="App runs on Vercel.",
             kind="decision",
             project="web-app",
             tags=["deploy", "vercel"],
         )
         new = self.store.save_memory(
-            title="Deploy hedefi güncellendi",
-            body="Uygulama Cloudflare Workers üzerine taşındı.",
+            title="Deploy target updated",
+            body="App migrated to Cloudflare Workers.",
             kind="decision",
             project="web-app",
             tags=["deploy", "cloudflare"],
@@ -75,8 +79,12 @@ class OmniBrainTests(unittest.TestCase):
         all_hits = self.store.search_memories("deploy", project="web-app", include_retired=True)
         self.assertEqual(len(all_hits), 2)
 
-    def test_antigravity_and_codex_indexers(self) -> None:
-        # Synthetic archived Antigravity root
+        archived = self.store.archive_memory(new["id"])
+        self.assertIsNotNone(archived)
+        self.assertEqual(archived["status"], "archived")
+        self.assertEqual(len(self.store.search_memories("deploy", project="web-app")), 0)
+
+    def test_indexers_and_query_centered_fts_snippet(self) -> None:
         ag = self.root / ".gemini_archive" / "antigravity"
         (ag / "brain" / "conv-1" / ".system_generated" / "logs").mkdir(parents=True)
         db = ag / "conversation_summaries.db"
@@ -90,9 +98,12 @@ class OmniBrainTests(unittest.TestCase):
         con.commit()
         con.close()
 
+        # Put target keyword deep in the transcript (>1500 chars) to verify FTS5 snippet() extraction
+        padding = "intro line filler text " * 90
         tr = ag / "brain" / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
         tr.write_text(
-            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nDaVinci ses senkron hatasını çöz\n</USER_REQUEST>"}) + "\n",
+            json.dumps({"type": "USER_INPUT", "content": f"<USER_REQUEST>\n{padding}\n</USER_REQUEST>"}) + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "content": "Kritik cozum: DaVinci ses senkronizasyonunda 48kHz PCM kullan."}) + "\n",
             encoding="utf-8",
         )
         (ag / "brain" / "conv-1" / "plan.md").write_text("# Render Plan\nFFmpeg + DaVinci Python API", encoding="utf-8")
@@ -102,35 +113,32 @@ class OmniBrainTests(unittest.TestCase):
         self.assertEqual(ag_counts["transcripts"], 1)
         self.assertEqual(ag_counts["artifacts"], 1)
 
-        # Synthetic Codex root
         cx = self.root / ".codex"
         cx.mkdir()
         (cx / "session_index.jsonl").write_text(
             json.dumps({"id": "cx-1", "thread_name": "Binance Scalp Terminal", "cwd": "C:/src/scalp"}) + "\n",
             encoding="utf-8",
         )
-        cx_counts = index_codex_root(self.store, cx)
-        self.assertEqual(cx_counts["sessions"], 1)
+        self.assertEqual(index_codex_root(self.store, cx)["sessions"], 1)
 
-        # Synthetic project doc
         proj = self.root / "my-proj"
         proj.mkdir()
         (proj / "STATE.md").write_text("# STATE\nPCB gerber üretimi tamamlandı.", encoding="utf-8")
-        p_counts = index_project_roots(self.store, [str(proj)])
-        self.assertEqual(p_counts["docs"], 1)
+        self.assertEqual(index_project_roots(self.store, [str(proj)])["docs"], 1)
 
-        # Verify searches
-        self.assertTrue(len(self.store.search_history("DaVinci ses senkron")) >= 1)
+        deep_hits = self.store.search_history("48kHz PCM")
+        self.assertTrue(len(deep_hits) >= 1)
+        self.assertIn("48khz", deep_hits[0]["snippet"].lower())
         self.assertTrue(len(self.store.search_history("Binance Scalp")) >= 1)
         self.assertTrue(len(self.store.search_history("PCB gerber")) >= 1)
 
     def test_mcp_protocol_roundtrip(self) -> None:
-        srv = OmniBrainMCPServer()
+        srv = MnemikMCPServer()
         srv.cfg = BrainConfig(home=self.root)
         srv.store = self.store
 
         init_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "omnibrain")
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "mnemik")
 
         list_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
@@ -140,7 +148,7 @@ class OmniBrainTests(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "memory_save", "arguments": {"title": "Test kural", "body": "PowerShell 5.1 kullan", "kind": "rule"}},
+            "params": {"name": "memory_save", "arguments": {"title": "Test rule", "body": "Use PowerShell 5.1 syntax", "kind": "rule"}},
         })
         self.assertFalse(save_resp["result"]["isError"])
 
@@ -153,46 +161,52 @@ class OmniBrainTests(unittest.TestCase):
         payload = json.loads(search_resp["result"]["content"][0]["text"])
         self.assertEqual(payload["count"], 1)
 
-    def test_installer_idempotent_and_uninstall(self) -> None:
+    def test_installer_multi_client_hooks_and_rules_roundtrip(self) -> None:
         ag_cfg = self.root / "mcp_config.json"
         cx_cfg = self.root / "config.toml"
-        cx_cfg.write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+        cl_cfg = self.root / "claude.json"
+        cx_cfg.write_text('model = "gpt-5.3"\n', encoding="utf-8")
 
         install_antigravity(ag_cfg, self.root)
         install_antigravity(ag_cfg, self.root)
-        parsed = json.loads(ag_cfg.read_text(encoding="utf-8"))
-        self.assertIn("omnibrain", parsed["mcpServers"])
+        self.assertIn("mnemik", json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"])
 
         install_codex(cx_cfg, self.root)
         install_codex(cx_cfg, self.root)
         toml_text = cx_cfg.read_text(encoding="utf-8")
-        self.assertEqual(toml_text.count("[mcp_servers.omnibrain]"), 1)
-        self.assertIn('model = "gpt-6.3-astra"', toml_text)
+        self.assertEqual(toml_text.count("[mcp_servers.mnemik]"), 1)
+        self.assertIn('model = "gpt-5.3"', toml_text)
+
+        install_claude(cl_cfg, self.root)
+        self.assertIn("mnemik", json.loads(cl_cfg.read_text(encoding="utf-8"))["mcpServers"])
 
         uninstall_antigravity(ag_cfg)
-        self.assertNotIn("omnibrain", json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"])
+        self.assertNotIn("mnemik", json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"])
         uninstall_codex(cx_cfg)
-        self.assertNotIn("[mcp_servers.omnibrain]", cx_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("[mcp_servers.mnemik]", cx_cfg.read_text(encoding="utf-8"))
+        uninstall_claude(cl_cfg)
+        self.assertNotIn("mnemik", json.loads(cl_cfg.read_text(encoding="utf-8"))["mcpServers"])
 
-        # Hooks and rules installer idempotency
         hooks_cfg = self.root / "hooks.json"
         install_antigravity_hooks(hooks_cfg, self.root)
         install_antigravity_hooks(hooks_cfg, self.root)
         hdata = json.loads(hooks_cfg.read_text(encoding="utf-8"))
-        self.assertIn("omnibrain-memory", hdata)
-        self.assertTrue(hdata["omnibrain-memory"]["enabled"])
+        self.assertIn("mnemik-memory", hdata)
+        self.assertTrue(hdata["mnemik-memory"]["enabled"])
         uninstall_antigravity_hooks(hooks_cfg)
-        self.assertNotIn("omnibrain-memory", json.loads(hooks_cfg.read_text(encoding="utf-8")))
+        self.assertNotIn("mnemik-memory", json.loads(hooks_cfg.read_text(encoding="utf-8")))
 
-        gemini_md = self.root / "GEMINI.md"
-        gemini_md.write_text("# User Rules\nKeep it clean.\n", encoding="utf-8")
-        install_global_memory_rule(gemini_md)
-        install_global_memory_rule(gemini_md)
-        gtext = gemini_md.read_text(encoding="utf-8")
-        self.assertEqual(gtext.count("BEGIN OMNIBRAIN MEMORY"), 1)
-        self.assertIn("# User Rules", gtext)
+        agents_md = self.root / "AGENTS.md"
+        agents_md.write_text("# Codex Rules\nBe concise.\n", encoding="utf-8")
+        install_memory_rule("codex", agents_md)
+        install_memory_rule("codex", agents_md)
+        atext = agents_md.read_text(encoding="utf-8")
+        self.assertEqual(atext.count("BEGIN MNEMIK MEMORY"), 1)
+        self.assertIn("# Codex Rules", atext)
+        uninstall_memory_rule("codex", agents_md)
+        self.assertNotIn("BEGIN MNEMIK MEMORY", agents_md.read_text(encoding="utf-8"))
 
-    def test_obsidian_two_way_vault_sync_and_registration(self) -> None:
+    def test_obsidian_two_way_sync_and_deleted_note_archiving(self) -> None:
         self.store.save_memory(
             title="Cloudflare DNS",
             body="Use Cloudflare Pages for zero-cost static hosting.",
@@ -200,33 +214,34 @@ class OmniBrainTests(unittest.TestCase):
             project="agency-engine",
             tags=["cloudflare", "hosting"],
         )
-        # Dashboard & project hub generated automatically
         self.assertTrue((self.vault_dir / DASHBOARD_NAME).is_file())
         self.assertTrue((self.vault_dir / "04-Projects" / "Project - agency-engine.md").is_file())
 
-        # User creates a manual note in Obsidian 06-Inbox/
         inbox_note = self.vault_dir / INBOX_FOLDER / "Klima Nisi.md"
         inbox_note.write_text("# Klima Servisi Fikri\nTeklif formu + Google Harita paketi 12000 TL.\n", encoding="utf-8")
 
         rep = sync_vault_to_store(self.store, self.vault_dir)
         self.assertEqual(rep["imported"], 1)
+        self.assertEqual(len(self.store.search_memories("Klima Servisi Google Harita")), 1)
 
-        hits = self.store.search_memories("Klima Servisi Google Harita")
-        self.assertEqual(len(hits), 1)
-        self.assertIn("12000 TL", hits[0]["body"])
-
-        # Re-export must NOT duplicate the user's inbox note into 05-Notes
+        # Re-export must NOT duplicate user inbox notes into 05-Notes
         export_all_memories_to_vault(self.store, self.vault_dir)
         self.assertEqual(len(list((self.vault_dir / "05-Notes").glob("*.md"))), 0)
 
-        # Register vault idempotently in synthetic obsidian.json
+        # Deleting the note in Obsidian archives it cleanly on next sync
+        inbox_note.unlink()
+        rep_del = sync_vault_to_store(self.store, self.vault_dir)
+        self.assertEqual(rep_del["archived"], 1)
+        self.assertEqual(len(self.store.search_memories("Klima Servisi Google Harita")), 0)
+
         obs_cfg = self.root / "obsidian.json"
         r1 = register_obsidian_vault(self.vault_dir, config_path=obs_cfg)
         r2 = register_obsidian_vault(self.vault_dir, config_path=obs_cfg)
         self.assertEqual(r1["status"], "registered")
         self.assertEqual(r2["status"], "already_registered")
+        self.assertTrue(is_vault_registered(self.vault_dir, config_path=obs_cfg))
 
-    def test_zero_idle_hooks_recall_dedup_and_stop(self) -> None:
+    def test_zero_idle_hooks_recall_dedup_stop_and_explicit_remember(self) -> None:
         cfg = BrainConfig(home=self.root, max_inject_chars=900)
         self.store.save_memory(
             title="WhatsApp Limit Kurali",
@@ -238,41 +253,42 @@ class OmniBrainTests(unittest.TestCase):
         art_dir = self.root / "artifacts"
         art_dir.mkdir()
 
-        # 1. invocationNum != 0 -> zero injection
-        res_skip_round = handle_pre_invocation(
-            {"invocationNum": 2, "lastUserInput": "WhatsApp mesaj limiti", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
-            cfg=cfg,
-            store=self.store,
+        self.assertEqual(
+            handle_pre_invocation(
+                {"invocationNum": 2, "lastUserInput": "WhatsApp limiti", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+                cfg=cfg,
+                store=self.store,
+            ),
+            {},
         )
-        self.assertEqual(res_skip_round, {})
-
-        # 2. Trivial prompt -> zero injection
-        res_trivial = handle_pre_invocation(
-            {"invocationNum": 0, "lastUserInput": "tamam", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
-            cfg=cfg,
-            store=self.store,
+        self.assertEqual(
+            handle_pre_invocation(
+                {"invocationNum": 0, "lastUserInput": "tamam", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+                cfg=cfg,
+                store=self.store,
+            ),
+            {},
         )
-        self.assertEqual(res_trivial, {})
 
-        # 3. Relevant prompt -> strict PreInvocationHookResult with recall
         res_hit = handle_pre_invocation(
             {"invocationNum": 0, "lastUserInput": "WhatsApp limiti neydi?", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
             cfg=cfg,
             store=self.store,
         )
         self.assertIn("injectSteps", res_hit)
-        msg = res_hit["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("WhatsApp Limit Kurali", msg)
+        self.assertIn("WhatsApp Limit Kurali", res_hit["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-        # 4. Repeating same topic in same conversation -> deduplicated (zero repeat bloat)
-        res_dup = handle_pre_invocation(
-            {"invocationNum": 0, "lastUserInput": "WhatsApp limiti neydi?", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
-            cfg=cfg,
-            store=self.store,
+        # Same topic in same conversation -> deduplicated
+        self.assertEqual(
+            handle_pre_invocation(
+                {"invocationNum": 0, "lastUserInput": "WhatsApp limiti neydi?", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+                cfg=cfg,
+                store=self.store,
+            ),
+            {},
         )
-        self.assertEqual(res_dup, {})
 
-        # 5. Stop hook indexes active transcript & allows stop
+        # Stop hook indexes active transcript AND captures explicit #kural / #remember with 0 LLM tokens
         tr = self.root / "transcript.jsonl"
         tr.write_text(
             json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>Obsidian entegrasyonu</USER_REQUEST>"}) + "\n",
@@ -281,6 +297,7 @@ class OmniBrainTests(unittest.TestCase):
         stop_res = handle_stop(
             {
                 "conversationId": "c-live",
+                "lastUserInput": "#kural: Tum API yanitlarinda UTF-8 kullan.",
                 "transcriptPath": str(tr),
                 "artifactDirectoryPath": str(art_dir),
                 "terminationReason": "NO_TOOL_CALL",
@@ -291,6 +308,8 @@ class OmniBrainTests(unittest.TestCase):
         )
         self.assertEqual(stop_res, {"decision": "allow"})
         self.assertTrue(len(self.store.search_history("Obsidian entegrasyonu")) >= 1)
+        captured = self.store.search_memories("UTF-8 kullan", kind="rule")
+        self.assertEqual(len(captured), 1)
 
 
 if __name__ == "__main__":

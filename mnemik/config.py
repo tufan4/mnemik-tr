@@ -10,11 +10,11 @@ from typing import Any
 
 
 def get_home_dir() -> Path:
-    """Return OmniBrain's private data directory (outside any public git repo)."""
-    env = os.environ.get("OMNIBRAIN_HOME")
+    """Return Mnemik's private data directory (strictly outside any public git repo)."""
+    env = os.environ.get("MNEMIK_HOME")
     if env:
         return Path(env).expanduser().resolve()
-    return (Path.home() / ".omni-brain").resolve()
+    return (Path.home() / ".mnemik").resolve()
 
 
 @dataclass
@@ -100,7 +100,7 @@ def discover_codex_roots() -> list[str]:
 
 
 def load_config(home: Path | None = None) -> BrainConfig:
-    """Load config from ~/.omni-brain/config.json or initialize with auto-discovered roots."""
+    """Load config from ~/.mnemik/config.json or initialize with auto-discovered roots."""
     base = (home or get_home_dir()).resolve()
     cfg = BrainConfig(home=base)
     cfg.ensure_dirs()
@@ -122,7 +122,6 @@ def load_config(home: Path | None = None) -> BrainConfig:
         except (OSError, ValueError):
             pass
 
-    # Merge newly discovered roots without duplicates
     changed = False
     for r in discover_antigravity_roots():
         if r not in cfg.antigravity_roots:

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mnemik"
+version = "2.1.0"
+description = "Zero-idle, zero-bloat local memory, two-way Obsidian Vault, and multi-agent context engine for AI coding agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+mnemik = "mnemik.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mnemik*"]

@@ -105,7 +105,7 @@ class BrainStore:
             con.executescript(SCHEMA_SQL)
 
     def _write_markdown_mirror(self, rec: dict[str, Any]) -> None:
-        """Keep a clean human-readable Markdown mirror of every saved memory/decision."""
+        """Keep a lightweight Markdown mirror under notes/ alongside the Obsidian Vault."""
         kind_dir = self.notes_dir / rec["kind"]
         kind_dir.mkdir(parents=True, exist_ok=True)
         md_path = kind_dir / f"{rec['id']}.md"
@@ -236,39 +236,42 @@ class BrainStore:
             rebuild_dashboard(self, self.vault_dir)
         return rec
 
-    def get_memory(self, record_id: str) -> dict[str, Any] | None:
+    def archive_memory(self, record_id: str) -> dict[str, Any] | None:
+        """Archive a memory record so it no longer appears in active recall."""
+        now = utc_now()
         with self._connect() as con:
-            row = con.execute("SELECT * FROM memories WHERE id = ?", (record_id,)).fetchone()
-            return self._row_to_memory(row) if row else None
+            cur = con.execute(
+                "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?",
+                (now, record_id.strip()),
+            )
+            if not cur.rowcount:
+                return None
+            row = con.execute("SELECT * FROM memories WHERE id = ?", (record_id.strip(),)).fetchone()
+            rec = self._row_to_memory(row) if row else None
+        if rec:
+            self._write_markdown_mirror(rec)
+            if not str(rec.get("source", "")).startswith("obsidian:"):
+                write_memory_to_vault(self.vault_dir, rec)
+            rebuild_dashboard(self, self.vault_dir)
+        return rec
 
-    def list_memories(self, *, status: str = "active", limit: int = 200) -> list[dict[str, Any]]:
-        limit = max(1, min(limit, 1000))
+    def archive_missing_obsidian_sources(self, present_rel_paths: set[str]) -> int:
+        """Mark previously imported obsidian:* memories archived if their source file was deleted."""
+        now = utc_now()
+        archived = 0
         with self._connect() as con:
-            if status:
-                rows = con.execute(
-                    "SELECT * FROM memories WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-        return [self._row_to_memory(r) for r in rows]
-
-    def get_vault_hashes(self) -> dict[str, str]:
-        with self._connect() as con:
-            row = con.execute("SELECT value FROM sync_meta WHERE key = 'vault_hashes'").fetchone()
-            if not row:
-                return {}
-            try:
-                parsed = json.loads(row["value"])
-                return parsed if isinstance(parsed, dict) else {}
-            except ValueError:
-                return {}
-
-    def set_vault_hashes(self, hashes: dict[str, str]) -> None:
-        self.set_meta("vault_hashes", json.dumps(hashes, ensure_ascii=False))
+            rows = con.execute(
+                "SELECT id, source FROM memories WHERE status = 'active' AND source LIKE 'obsidian:%'"
+            ).fetchall()
+            for r in rows:
+                rel = str(r["source"])[len("obsidian:") :]
+                if rel not in present_rel_paths:
+                    con.execute(
+                        "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?",
+                        (now, r["id"]),
+                    )
+                    archived += 1
+        return archived
 
     def _row_to_memory(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -285,6 +288,46 @@ class BrainStore:
             "updated_at": row["updated_at"],
             "verified_at": row["verified_at"],
         }
+
+    def get_memory(self, record_id: str) -> dict[str, Any] | None:
+        with self._connect() as con:
+            row = con.execute("SELECT * FROM memories WHERE id = ?", (record_id,)).fetchone()
+            return self._row_to_memory(row) if row else None
+
+    def list_memories(self, *, status: str = "active", kind: str = "", project: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 1000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if kind.strip():
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
+        if project.strip():
+            clauses.append("LOWER(project) = LOWER(?)")
+            params.append(project.strip())
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as con:
+            rows = con.execute(
+                f"SELECT * FROM memories {where_sql} ORDER BY updated_at DESC LIMIT ?",
+                [*params, limit],
+            ).fetchall()
+        return [self._row_to_memory(r) for r in rows]
+
+    def get_vault_hashes(self) -> dict[str, str]:
+        with self._connect() as con:
+            row = con.execute("SELECT value FROM sync_meta WHERE key = 'vault_hashes'").fetchone()
+            if not row:
+                return {}
+            try:
+                parsed = json.loads(row["value"])
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+
+    def set_vault_hashes(self, hashes: dict[str, str]) -> None:
+        self.set_meta("vault_hashes", json.dumps(hashes, ensure_ascii=False))
 
     def search_memories(
         self,
@@ -411,7 +454,7 @@ class BrainStore:
         limit: int = 8,
         budget_chars: int = 4500,
     ) -> list[dict[str, Any]]:
-        """Search indexed Antigravity (active + archived), Codex, and project docs."""
+        """Search indexed Antigravity (active + archived), Codex, and project docs with query-centered snippets."""
         limit = max(1, min(limit, 25))
         fts_q = build_fts_query(query)
         params: list[Any] = []
@@ -423,13 +466,15 @@ class BrainStore:
         with self._connect() as con:
             if not fts_q:
                 rows = con.execute(
-                    f"SELECT h.* FROM history_items h WHERE 1=1 {where_sql} ORDER BY h.updated_at DESC LIMIT ?",
+                    f"SELECT h.*, '' AS matched_excerpt FROM history_items h WHERE 1=1 {where_sql} ORDER BY h.updated_at DESC LIMIT ?",
                     [*params, limit],
                 ).fetchall()
             else:
                 rows = con.execute(
                     f"""
-                    SELECT h.*, bm25(history_fts, 4.0, 2.0, 1.0) AS rank
+                    SELECT h.*,
+                           snippet(history_fts, 3, '', '', '...', 36) AS matched_excerpt,
+                           bm25(history_fts, 4.0, 2.0, 1.0) AS rank
                     FROM history_fts f
                     JOIN history_items h ON h.id = f.id
                     WHERE history_fts MATCH ? {where_sql}
@@ -442,7 +487,8 @@ class BrainStore:
         results: list[dict[str, Any]] = []
         used = 0
         for row in rows:
-            snippet = row["snippet"] or ""
+            excerpt = (row["matched_excerpt"] or "").strip()
+            snippet = excerpt if len(excerpt) >= 24 else (row["snippet"] or "")
             if used + len(snippet) > budget_chars and results:
                 break
             if len(snippet) > 900:

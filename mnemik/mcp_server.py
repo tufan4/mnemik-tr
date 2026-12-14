@@ -1,4 +1,4 @@
-"""Pure-stdlib JSON-RPC 2.0 MCP Stdio Server (5 ultra-lean tools, zero context bloat)."""
+"""Pure-stdlib JSON-RPC 2.0 MCP Stdio Server for Mnemik (5 ultra-lean tools, zero context bloat)."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "history_search",
         "description": (
             "Aktif ve arşivlenmiş yapay zeka sohbet geçmişinde, üretilen artifact dosyalarında "
-            "ve kayıtlı proje dokümanlarında isteğe bağlı arama yapar."
+            "ve kayıtlı proje dokümanlarında sorgu odaklı kesitlerle arama yapar."
         ),
         "inputSchema": {
             "type": "object",
@@ -115,7 +115,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 
-class OmniBrainMCPServer:
+class MnemikMCPServer:
     """Minimal, rock-solid JSON-RPC 2.0 MCP server over stdio."""
 
     def __init__(self) -> None:
@@ -184,7 +184,6 @@ class OmniBrainMCPServer:
         req_id = req.get("id")
         params = req.get("params") or {}
 
-        # Notifications have no id and expect no response
         if req_id is None:
             return None
 
@@ -196,7 +195,7 @@ class OmniBrainMCPServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "omnibrain", "version": __version__},
+                    "serverInfo": {"name": "mnemik", "version": __version__},
                 },
             }
 

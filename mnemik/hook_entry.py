@@ -11,7 +11,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from omnibrain.hooks import run_hook_cli  # noqa: E402
+from mnemik.hooks import run_hook_cli  # noqa: E402
 
 if __name__ == "__main__":
     event = sys.argv[1] if len(sys.argv) > 1 else ""

@@ -1,4 +1,4 @@
-"""Zero-token read-only indexers for Antigravity, GPT Codex, and project docs."""
+"""Zero-token read-only indexers for Antigravity, GPT Codex, project docs, and Obsidian Vault."""
 
 from __future__ import annotations
 
@@ -66,7 +66,6 @@ def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
     parent_name = ag_root.parent.name.lower()
     source_client = "antigravity" if parent_name == ".gemini" else f"antigravity:{ag_root.parent.name}"
 
-    # 1. Index conversation_summaries.db (read-only immutable/ro mode)
     db_file = ag_root / "conversation_summaries.db"
     titles_by_id: dict[str, str] = {}
     workspaces_by_id: dict[str, str] = {}
@@ -78,7 +77,6 @@ def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
             rows = con.execute(
                 "SELECT conversation_id, title, preview, workspace_uris, last_modified_time FROM conversation_summaries"
             ).fetchall()
-            # Also gather FTS bodies if available
             fts_bodies: dict[str, list[str]] = {}
             try:
                 for frow in con.execute(
@@ -121,7 +119,6 @@ def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
             if con is not None:
                 con.close()
 
-    # 2. Index transcript.jsonl & user-facing markdown artifacts under brain/<conv_id>
     brain_dir = ag_root / "brain"
     if brain_dir.is_dir():
         for conv_dir in brain_dir.iterdir():
@@ -175,12 +172,11 @@ def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
 
 
 def index_codex_root(store: BrainStore, codex_root: Path) -> dict[str, int]:
-    """Read-only index of GPT Codex session_index.jsonl, history.jsonl, and AGENTS.md."""
+    """Read-only index of GPT Codex session_index.jsonl and history.jsonl."""
     counts = {"sessions": 0, "updated": 0}
     if not codex_root.is_dir():
         return counts
 
-    # 1. session_index.jsonl
     idx_file = codex_root / "session_index.jsonl"
     if idx_file.is_file():
         try:
@@ -212,7 +208,6 @@ def index_codex_root(store: BrainStore, codex_root: Path) -> dict[str, int]:
         except OSError:
             pass
 
-    # 2. history.jsonl (recent Codex user prompts)
     hist_file = codex_root / "history.jsonl"
     if hist_file.is_file():
         try:
@@ -313,7 +308,7 @@ def index_single_project_root(store: BrainStore, root: Path) -> dict[str, int]:
 
 
 def index_project_roots(store: BrainStore, project_roots: list[str]) -> dict[str, int]:
-    """Index STATE.md, ARCHITECTURE.md, and README.md from registered external project folders."""
+    """Index STATE.md, ARCHITECTURE.md, README.md, AGENTS.md, and GEMINI.md from project folders."""
     counts = {"docs": 0, "updated": 0}
     target_names = ("STATE.md", "ARCHITECTURE.md", "README.md", "AGENTS.md", "GEMINI.md")
     for root_str in project_roots:
@@ -346,7 +341,7 @@ def index_project_roots(store: BrainStore, project_roots: list[str]) -> dict[str
 
 
 def sync_all(cfg: BrainConfig, store: BrainStore) -> dict[str, Any]:
-    """Run incremental zero-token sync across all configured sources and Obsidian vault."""
+    """Run incremental zero-token sync across all configured sources and Obsidian Vault."""
     report: dict[str, Any] = {"antigravity": {}, "codex": {}, "projects": {}, "vault": {}}
     for ag in cfg.antigravity_roots:
         report["antigravity"][ag] = index_antigravity_root(store, Path(ag))

@@ -1,4 +1,4 @@
-"""Safe, idempotent multi-client MCP installer for Antigravity, GPT Codex, and Claude Code."""
+"""Safe, idempotent multi-client installer for Antigravity, GPT Codex, Claude Code, Hooks, and Obsidian."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .vault import register_obsidian_vault
+from .vault import is_vault_registered, register_obsidian_vault
 
 
 def _repo_root() -> Path:
@@ -22,13 +22,40 @@ def _python_exe() -> str:
 
 def _backup(path: Path) -> None:
     if path.exists() and path.stat().st_size > 0:
-        bak = path.with_suffix(path.suffix + ".omnibrain.bak")
+        bak = path.with_suffix(path.suffix + ".mnemik.bak")
         if not bak.exists():
             shutil.copy2(path, bak)
 
 
+def _win_safe_path(path_str: str) -> str:
+    """Avoid unnecessary quotes on Windows cmd /c; quote only if whitespace exists."""
+    if " " not in path_str:
+        return path_str
+    return f'"{path_str}"'
+
+
+def _hook_command(repo_root: Path, event: str) -> str:
+    """Build a reliable cross-platform command string for Antigravity hooks.json."""
+    py = _python_exe()
+    entry = str((repo_root / "mnemik" / "hook_entry.py").resolve())
+    if sys.platform == "win32":
+        return f"{_win_safe_path(py)} {_win_safe_path(entry)} {event}"
+    return f'"{py}" "{entry}" {event}'
+
+
+def _json_mcp_entry(repo_root: Path) -> dict[str, Any]:
+    return {
+        "command": _python_exe(),
+        "args": ["-m", "mnemik", "mcp"],
+        "env": {
+            "PYTHONPATH": str(repo_root.resolve()),
+            "PYTHONUTF8": "1",
+        },
+    }
+
+
 def install_antigravity(config_path: Path | None = None, repo_root: Path | None = None) -> dict[str, Any]:
-    """Register omnibrain stdio MCP server in ~/.gemini/config/mcp_config.json."""
+    """Register mnemik stdio MCP server in ~/.gemini/config/mcp_config.json."""
     target = config_path or (Path.home() / ".gemini" / "config" / "mcp_config.json")
     root = (repo_root or _repo_root()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -44,14 +71,7 @@ def install_antigravity(config_path: Path | None = None, repo_root: Path | None 
                 data = {}
 
     servers = data.setdefault("mcpServers", {})
-    servers["omnibrain"] = {
-        "command": _python_exe(),
-        "args": ["-m", "omnibrain", "mcp"],
-        "env": {
-            "PYTHONPATH": str(root),
-            "PYTHONUTF8": "1",
-        },
-    }
+    servers["mnemik"] = _json_mcp_entry(root)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"client": "antigravity", "status": "installed", "path": str(target)}
 
@@ -64,13 +84,13 @@ def uninstall_antigravity(config_path: Path | None = None) -> dict[str, Any]:
     if not raw:
         return {"client": "antigravity", "status": "empty", "path": str(target)}
     data = json.loads(raw)
-    removed = bool(data.get("mcpServers", {}).pop("omnibrain", None))
+    removed = bool(data.get("mcpServers", {}).pop("mnemik", None))
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"client": "antigravity", "status": "removed" if removed else "absent", "path": str(target)}
 
 
 _CODEX_BLOCK_RE = re.compile(
-    r"\n?# BEGIN OMNIBRAIN MCP\n.*?# END OMNIBRAIN MCP\n?",
+    r"\n?# BEGIN MNEMIK MCP\n.*?# END MNEMIK MCP\n?",
     re.DOTALL,
 )
 
@@ -80,7 +100,7 @@ def _toml_str(val: str) -> str:
 
 
 def install_codex(config_path: Path | None = None, repo_root: Path | None = None) -> dict[str, Any]:
-    """Register omnibrain stdio MCP server in ~/.codex/config.toml without disturbing existing settings."""
+    """Register mnemik stdio MCP server in ~/.codex/config.toml without disturbing existing settings."""
     target = config_path or (Path.home() / ".codex" / "config.toml")
     root = (repo_root or _repo_root()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -90,15 +110,15 @@ def install_codex(config_path: Path | None = None, repo_root: Path | None = None
     cleaned = _CODEX_BLOCK_RE.sub("\n", existing).rstrip()
 
     block = "\n".join([
-        "# BEGIN OMNIBRAIN MCP",
-        "[mcp_servers.omnibrain]",
+        "# BEGIN MNEMIK MCP",
+        "[mcp_servers.mnemik]",
         f"command = {_toml_str(_python_exe())}",
-        'args = ["-m", "omnibrain", "mcp"]',
+        'args = ["-m", "mnemik", "mcp"]',
         "",
-        "[mcp_servers.omnibrain.env]",
+        "[mcp_servers.mnemik.env]",
         f"PYTHONPATH = {_toml_str(str(root))}",
         'PYTHONUTF8 = "1"',
-        "# END OMNIBRAIN MCP",
+        "# END MNEMIK MCP",
     ])
     new_text = (cleaned + "\n\n" + block + "\n") if cleaned else (block + "\n")
     target.write_text(new_text, encoding="utf-8")
@@ -117,7 +137,7 @@ def uninstall_codex(config_path: Path | None = None) -> dict[str, Any]:
 
 
 def install_claude(config_path: Path | None = None, repo_root: Path | None = None) -> dict[str, Any]:
-    """Register omnibrain stdio MCP server in ~/.claude.json (Claude Code user scope)."""
+    """Register mnemik stdio MCP server in ~/.claude.json (Claude Code user scope)."""
     target = config_path or (Path.home() / ".claude.json")
     root = (repo_root or _repo_root()).resolve()
     _backup(target)
@@ -132,32 +152,22 @@ def install_claude(config_path: Path | None = None, repo_root: Path | None = Non
                 data = {}
 
     servers = data.setdefault("mcpServers", {})
-    servers["omnibrain"] = {
-        "command": _python_exe(),
-        "args": ["-m", "omnibrain", "mcp"],
-        "env": {
-            "PYTHONPATH": str(root),
-            "PYTHONUTF8": "1",
-        },
-    }
+    servers["mnemik"] = _json_mcp_entry(root)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"client": "claude", "status": "installed", "path": str(target)}
 
 
-def _win_safe_path(path_str: str) -> str:
-    """Avoid unnecessary quotes on Windows cmd /c; quote only if whitespace exists."""
-    if " " not in path_str:
-        return path_str
-    return f'"{path_str}"'
-
-
-def _hook_command(repo_root: Path, event: str) -> str:
-    """Build a reliable cross-platform command string for Antigravity hooks.json."""
-    py = _python_exe()
-    entry = str((repo_root / "omnibrain" / "hook_entry.py").resolve())
-    if sys.platform == "win32":
-        return f"{_win_safe_path(py)} {_win_safe_path(entry)} {event}"
-    return f'"{py}" "{entry}" {event}'
+def uninstall_claude(config_path: Path | None = None) -> dict[str, Any]:
+    target = config_path or (Path.home() / ".claude.json")
+    if not target.exists():
+        return {"client": "claude", "status": "not_found", "path": str(target)}
+    raw = target.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return {"client": "claude", "status": "empty", "path": str(target)}
+    data = json.loads(raw)
+    removed = bool(data.get("mcpServers", {}).pop("mnemik", None))
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"client": "claude", "status": "removed" if removed else "absent", "path": str(target)}
 
 
 def install_antigravity_hooks(hooks_path: Path | None = None, repo_root: Path | None = None) -> dict[str, Any]:
@@ -178,7 +188,7 @@ def install_antigravity_hooks(hooks_path: Path | None = None, repo_root: Path | 
             except ValueError:
                 data = {}
 
-    data["omnibrain-memory"] = {
+    data["mnemik-memory"] = {
         "enabled": True,
         "PreInvocation": [
             {
@@ -207,41 +217,108 @@ def uninstall_antigravity_hooks(hooks_path: Path | None = None) -> dict[str, Any
     if not raw:
         return {"component": "antigravity_hooks", "status": "empty", "path": str(target)}
     data = json.loads(raw)
-    removed = bool(data.pop("omnibrain-memory", None))
+    removed = bool(data.pop("mnemik-memory", None))
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"component": "antigravity_hooks", "status": "removed" if removed else "absent", "path": str(target)}
 
 
 _RULES_BLOCK_RE = re.compile(
-    r"\n?<!-- BEGIN OMNIBRAIN MEMORY -->.*?<!-- END OMNIBRAIN MEMORY -->\n?",
+    r"\n?<!-- BEGIN MNEMIK MEMORY -->.*?<!-- END MNEMIK MEMORY -->\n?",
     re.DOTALL,
 )
 
+_CLIENT_RULE_PATHS = {
+    "antigravity": lambda: Path.home() / ".gemini" / "GEMINI.md",
+    "codex": lambda: Path.home() / ".codex" / "AGENTS.md",
+    "claude": lambda: Path.home() / ".claude" / "CLAUDE.md",
+}
 
-def install_global_memory_rule(gemini_md_path: Path | None = None) -> dict[str, Any]:
-    """Append a compact, idempotent OmniBrain memory protocol block to ~/.gemini/GEMINI.md."""
-    target = gemini_md_path or (Path.home() / ".gemini" / "GEMINI.md")
+
+def install_memory_rule(client: str = "antigravity", rule_path: Path | None = None) -> dict[str, Any]:
+    """Append a compact, idempotent Mnemik memory protocol block to client global instructions."""
+    cl = client.lower().strip()
+    target = rule_path or _CLIENT_RULE_PATHS.get(cl, _CLIENT_RULE_PATHS["antigravity"])()
     target.parent.mkdir(parents=True, exist_ok=True)
     _backup(target)
 
     existing = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
     cleaned = _RULES_BLOCK_RE.sub("\n", existing).rstrip()
     block = "\n".join([
-        "<!-- BEGIN OMNIBRAIN MEMORY -->",
-        "## OmniBrain Otomatik Hafıza Protokolü (Sıfır Kota İsrafı)",
-        "- Önemli kalıcı kuralları, mimari kararları ve zor çözülen hataları kullanıcı istemeden `omnibrain.memory_save` ile kısa ve öz kaydet (güncelleyince `supersedes` kullan).",
-        "- Geçmiş sohbet veya proje detayı gerektiğinde sadece ihtiyaç anında `omnibrain.memory_search` veya `omnibrain.history_search` çağır; gereksiz toplu arama yapma.",
-        "<!-- END OMNIBRAIN MEMORY -->",
+        "<!-- BEGIN MNEMIK MEMORY -->",
+        "## Mnemik Otomatik Hafıza Protokolü (Sıfır Kota İsrafı)",
+        "- Kalıcı kuralları, mimari kararları ve zor çözülen hataları kullanıcı istemeden `mnemik.memory_save` ile kısa kaydet (güncelleyince `supersedes` kullan).",
+        "- Geçmiş sohbet, Obsidian notu veya proje detayı gerektiğinde sadece ihtiyaç anında `mnemik.memory_search` veya `mnemik.history_search` çağır; gereksiz toplu arama yapma.",
+        "<!-- END MNEMIK MEMORY -->",
     ])
     new_text = (cleaned + "\n\n" + block + "\n") if cleaned else (block + "\n")
     target.write_text(new_text, encoding="utf-8")
-    return {"component": "global_rule", "status": "installed", "path": str(target)}
+    return {"component": f"rule:{cl}", "status": "installed", "path": str(target)}
+
+
+def uninstall_memory_rule(client: str = "antigravity", rule_path: Path | None = None) -> dict[str, Any]:
+    cl = client.lower().strip()
+    target = rule_path or _CLIENT_RULE_PATHS.get(cl, _CLIENT_RULE_PATHS["antigravity"])()
+    if not target.exists():
+        return {"component": f"rule:{cl}", "status": "not_found", "path": str(target)}
+    existing = target.read_text(encoding="utf-8", errors="replace")
+    cleaned, count = _RULES_BLOCK_RE.subn("\n", existing)
+    if count:
+        target.write_text(cleaned.rstrip() + "\n", encoding="utf-8")
+    return {"component": f"rule:{cl}", "status": "removed" if count else "absent", "path": str(target)}
 
 
 def install_obsidian_vault(vault_dir: Path, config_path: Path | None = None) -> dict[str, Any]:
-    """Initialize and register the OmniBrain Obsidian vault."""
+    """Initialize and register the Mnemik Obsidian vault."""
     res = register_obsidian_vault(vault_dir, config_path=config_path)
     return {"component": "obsidian_vault", **res}
+
+
+def inspect_install_status(vault_dir: Path) -> dict[str, Any]:
+    """Inspect active MCP, hook, rule, and Obsidian vault registrations for `mnemik doctor`."""
+    home = Path.home()
+    status: dict[str, Any] = {
+        "antigravity_mcp": False,
+        "antigravity_hooks": False,
+        "codex_mcp": False,
+        "claude_mcp": False,
+        "obsidian_vault_registered": is_vault_registered(vault_dir),
+        "rules": {},
+    }
+
+    ag_mcp = home / ".gemini" / "config" / "mcp_config.json"
+    if ag_mcp.exists():
+        try:
+            d = json.loads(ag_mcp.read_text(encoding="utf-8", errors="replace"))
+            status["antigravity_mcp"] = "mnemik" in (d.get("mcpServers") or {})
+        except ValueError:
+            pass
+
+    ag_hooks = home / ".gemini" / "config" / "hooks.json"
+    if ag_hooks.exists():
+        try:
+            d = json.loads(ag_hooks.read_text(encoding="utf-8", errors="replace"))
+            h = d.get("mnemik-memory")
+            status["antigravity_hooks"] = isinstance(h, dict) and bool(h.get("enabled", True))
+        except ValueError:
+            pass
+
+    cx = home / ".codex" / "config.toml"
+    if cx.exists():
+        status["codex_mcp"] = "[mcp_servers.mnemik]" in cx.read_text(encoding="utf-8", errors="replace")
+
+    cl = home / ".claude.json"
+    if cl.exists():
+        try:
+            d = json.loads(cl.read_text(encoding="utf-8", errors="replace"))
+            status["claude_mcp"] = "mnemik" in (d.get("mcpServers") or {})
+        except ValueError:
+            pass
+
+    for cname, fn in _CLIENT_RULE_PATHS.items():
+        p = fn()
+        status["rules"][cname] = p.exists() and "BEGIN MNEMIK MEMORY" in p.read_text(encoding="utf-8", errors="replace")
+
+    return status
 
 
 def install_clients(
@@ -260,12 +337,16 @@ def install_clients(
             results.append(install_antigravity(repo_root=repo_root))
             if with_hooks:
                 results.append(install_antigravity_hooks(repo_root=repo_root))
+            if with_rules:
+                results.append(install_memory_rule("antigravity"))
         elif cl == "codex":
             results.append(install_codex(repo_root=repo_root))
+            if with_rules:
+                results.append(install_memory_rule("codex"))
         elif cl == "claude":
             results.append(install_claude(repo_root=repo_root))
+            if with_rules:
+                results.append(install_memory_rule("claude"))
     if with_obsidian and vault_dir is not None:
         results.append(install_obsidian_vault(vault_dir))
-    if with_rules:
-        results.append(install_global_memory_rule())
     return results

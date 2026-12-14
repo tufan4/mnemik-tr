@@ -1,4 +1,4 @@
-"""Command-line interface for OmniBrain."""
+"""Command-line interface for Mnemik."""
 
 from __future__ import annotations
 
@@ -12,13 +12,16 @@ from .config import load_config
 from .hooks import run_hook_cli
 from .indexer import sync_all
 from .installer import (
+    inspect_install_status,
     install_clients,
     install_obsidian_vault,
     uninstall_antigravity,
     uninstall_antigravity_hooks,
+    uninstall_claude,
     uninstall_codex,
+    uninstall_memory_rule,
 )
-from .mcp_server import OmniBrainMCPServer
+from .mcp_server import MnemikMCPServer
 from .store import BrainStore
 from .vault import export_all_memories_to_vault, sync_vault_to_store
 
@@ -29,14 +32,14 @@ def _print_json(data: object) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="omnibrain",
-        description="Sıfır boşta tüketimli, kota dostu yerel hafıza, Obsidian Kasası ve çoklu ajan bağlam motoru.",
+        prog="mnemik",
+        description="Sıfır boşta tüketimli, kota dostu yerel hafıza, çift yönlü Obsidian Kasası ve çoklu ajan bağlam motoru.",
     )
-    parser.add_argument("--version", action="version", version=f"omnibrain {__version__}")
+    parser.add_argument("--version", action="version", version=f"mnemik {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("sync", help="Antigravity, Codex, proje dokümanları ve Obsidian Kasasını artımlı indeksle.")
-    sub.add_parser("doctor", help="Sistem sağlığı, kural bütçesi ve keşfedilen kaynakları denetle.")
+    sub.add_parser("doctor", help="Sistem sağlığı, kayıt durumları, kural bütçesi ve keşfedilen kaynakları denetle.")
     sub.add_parser("mcp", help="JSON-RPC 2.0 MCP stdio sunucusunu çalıştır.")
 
     p_search = sub.add_parser("search", help="Kayıtlı hafıza, kural ve kararlarda ara.")
@@ -45,6 +48,15 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("--project", default="", help="Proje filtresi")
     p_search.add_argument("--limit", type=int, default=8)
     p_search.add_argument("--include-retired", action="store_true")
+
+    p_list = sub.add_parser("list", help="Kayıtlı hafıza girdilerini listele.")
+    p_list.add_argument("--kind", default="", help="rule | decision | fix | project | note")
+    p_list.add_argument("--project", default="", help="Proje filtresi")
+    p_list.add_argument("--status", default="active", choices=["active", "superseded", "archived", "all"])
+    p_list.add_argument("--limit", type=int, default=30)
+
+    p_forget = sub.add_parser("forget", help="Verilen ID'li hafıza kaydını arşivle.")
+    p_forget.add_argument("id", help="Arşivlenecek kayıt ID'si")
 
     p_hist = sub.add_parser("history", help="Geçmiş Antigravity/Codex sohbetlerinde ve artifact'larda ara.")
     p_hist.add_argument("query", nargs="*", help="Arama sorgusu")
@@ -62,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     p_proj = sub.add_parser("add-project", help="Harici proje klasörünü salt-okunur doküman indeksine ekle.")
     p_proj.add_argument("path", help="Proje klasör yolu")
 
-    p_inst = sub.add_parser("install", help="Global MCP sunucusu, sıfır boşta tüketimli hook'lar ve Obsidian Kasası kur.")
+    p_inst = sub.add_parser("install", help="Global MCP sunucusu, sıfır boşta tüketimli hook'lar, kurallar ve Obsidian Kasası kur.")
     p_inst.add_argument(
         "--clients",
         nargs="+",
@@ -71,16 +83,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_inst.add_argument("--no-hooks", action="store_true", help="Antigravity yaşam döngüsü hook kurulumunu atla.")
     p_inst.add_argument("--no-obsidian", action="store_true", help="Obsidian Kasa kaydını atla.")
-    p_inst.add_argument("--rules", action="store_true", help="~/.gemini/GEMINI.md içine kısa OmniBrain protokolünü ekle.")
+    p_inst.add_argument("--rules", action="store_true", help="İstemci kural dosyalarına kısa Mnemik protokolünü ekle.")
 
-    p_uninst = sub.add_parser("uninstall", help="Global MCP sunucusu ve hook kayıtlarını kaldır.")
+    p_uninst = sub.add_parser("uninstall", help="Global MCP, hook ve kural kayıtlarını kaldır.")
     p_uninst.add_argument(
         "--clients",
         nargs="+",
         default=["antigravity", "codex"],
-        choices=["antigravity", "codex"],
+        choices=["antigravity", "codex", "claude"],
     )
     p_uninst.add_argument("--keep-hooks", action="store_true", help="Antigravity hook kayıtlarını koru.")
+    p_uninst.add_argument("--keep-rules", action="store_true", help="İstemci global hafıza kurallarını koru.")
 
     p_hook = sub.add_parser("hook", help="Stdin'den JSON okuyarak Antigravity yaşam döngüsü hook'unu çalıştır.")
     p_hook.add_argument("event", choices=["pre-invocation", "stop"])
@@ -91,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "mcp":
-        OmniBrainMCPServer().run_stdio()
+        MnemikMCPServer().run_stdio()
         return 0
 
     if args.cmd == "hook":
@@ -107,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "doctor":
         st = store.stats()
+        inst = inspect_install_status(cfg.vault_dir)
         warnings: list[str] = []
         if st["active_rules_chars"] > 8000:
             warnings.append(
@@ -114,10 +128,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         if not cfg.antigravity_roots and not cfg.codex_roots:
             warnings.append("No Antigravity or Codex history directories discovered.")
+        if not any((inst["antigravity_mcp"], inst["codex_mcp"], inst["claude_mcp"])):
+            warnings.append("No AI client MCP registration detected. Run `python -m mnemik install`.")
         _print_json({
             "version": __version__,
             "home": str(cfg.home),
             "config": cfg.to_dict(),
+            "registrations": inst,
             "stats": st,
             "warnings": warnings,
             "healthy": len(warnings) == 0,
@@ -125,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "search":
+        sync_vault_to_store(store, cfg.vault_dir)
         q = " ".join(args.query).strip()
         rows = store.search_memories(
             q,
@@ -134,6 +152,20 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
         )
         _print_json({"query": q, "count": len(rows), "results": rows})
+        return 0
+
+    if args.cmd == "list":
+        status_filter = "" if args.status == "all" else args.status
+        rows = store.list_memories(status=status_filter, kind=args.kind, project=args.project, limit=args.limit)
+        _print_json({"count": len(rows), "results": rows})
+        return 0
+
+    if args.cmd == "forget":
+        rec = store.archive_memory(args.id)
+        if not rec:
+            _print_json({"archived": False, "error": f"Record not found: {args.id}"})
+            return 1
+        _print_json({"archived": True, "record": rec})
         return 0
 
     if args.cmd == "history":
@@ -186,8 +218,16 @@ def main(argv: list[str] | None = None) -> int:
                 res.append(uninstall_antigravity())
                 if not args.keep_hooks:
                     res.append(uninstall_antigravity_hooks())
+                if not args.keep_rules:
+                    res.append(uninstall_memory_rule("antigravity"))
             elif c == "codex":
                 res.append(uninstall_codex())
+                if not args.keep_rules:
+                    res.append(uninstall_memory_rule("codex"))
+            elif c == "claude":
+                res.append(uninstall_claude())
+                if not args.keep_rules:
+                    res.append(uninstall_memory_rule("claude"))
         _print_json({"uninstalled": res})
         return 0
 

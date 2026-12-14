@@ -59,7 +59,7 @@ def create_background_chat(
     """Spawn a new background Antigravity conversation with an initial prompt."""
     payload: dict[str, Any] = {
         "model": model or "flash",
-        "tags": tags or ["omnibrain-bg"],
+        "tags": tags or ["mnemik-bg"],
         "prompt": [{"text": prompt}],
     }
     if title.strip():

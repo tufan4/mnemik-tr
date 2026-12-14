@@ -1,13 +1,15 @@
-"""Event-driven, zero-idle, zero-token Antigravity lifecycle hooks for OmniBrain.
+"""Event-driven, zero-idle, zero-token Antigravity lifecycle hooks for Mnemik.
 
 Runs strictly on user turn boundaries (PreInvocation with invocationNum==0 and Stop):
 - 0% CPU / 0 RAM / 0 LLM tokens while idle.
 - Strict character budget + per-conversation deduplication to prevent context bloat.
+- Explicit #remember / #hatirla zero-token capture on Stop without polluting memory.
 - Strict camelCase protojson stdout contract for Antigravity hooks.json.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -28,6 +30,10 @@ _TRIVIAL_PROMPTS = frozenset({
 
 _TAG_STRIP_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
 _SPACE_RE = re.compile(r"\s+")
+_REMEMBER_RE = re.compile(
+    r"(?:^|\s)(?:#remember|#hatirla|#hatırla|#kural|#rule)\s*[:\-]?\s*(.+)",
+    re.IGNORECASE,
+)
 
 
 def _clean_prompt(raw: str) -> str:
@@ -54,7 +60,7 @@ def _detect_workspace(payload: dict[str, Any]) -> Path | None:
 def _state_file(cfg: BrainConfig, payload: dict[str, Any]) -> Path:
     art_dir = payload.get("artifactDirectoryPath")
     if isinstance(art_dir, str) and art_dir.strip():
-        p = Path(art_dir.strip()) / "scratch" / ".omnibrain_hook_state.json"
+        p = Path(art_dir.strip()) / "scratch" / ".mnemik_hook_state.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
     conv_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("conversationId") or "default"))[:64]
@@ -92,6 +98,33 @@ def _compact(text: str, max_len: int) -> str:
     return flat[: max(20, max_len - 3)].rstrip() + "..."
 
 
+def _capture_explicit_remember(store: BrainStore, raw_input: str, project: str) -> bool:
+    """Save explicit #remember / #hatirla / #kural / #rule statements with 0 LLM tokens."""
+    prompt = _clean_prompt(raw_input)
+    m = _REMEMBER_RE.search(prompt)
+    if not m:
+        return False
+    captured = m.group(1).strip()
+    if len(captured) < 6:
+        return False
+    lowered = prompt.lower()
+    kind = "rule" if ("#kural" in lowered or "#rule" in lowered) else "note"
+    rec_id = f"{kind}-cap-" + hashlib.sha1(f"{project}:{captured}".encode("utf-8")).hexdigest()[:10]
+    if store.get_memory(rec_id) is not None:
+        return False
+    title = _compact(captured, 64)
+    store.save_memory(
+        title=title,
+        body=captured,
+        kind=kind,
+        project=project,
+        tags=["auto-capture"],
+        source="hook:remember",
+        record_id=rec_id,
+    )
+    return True
+
+
 def handle_pre_invocation(
     payload: dict[str, Any],
     *,
@@ -99,7 +132,6 @@ def handle_pre_invocation(
     store: BrainStore | None = None,
 ) -> dict[str, Any]:
     """Inject compact, deduplicated, zero-token memory recall once per user turn."""
-    # Gate strictly on the first model call of each user turn (never on tool-loop follow-ups)
     if int(payload.get("invocationNum") or 0) != 0:
         return {}
 
@@ -113,7 +145,7 @@ def handle_pre_invocation(
 
     store = store or BrainStore(cfg.db_path, cfg.notes_dir, cfg.vault_dir)
 
-    # Fast hash-gated Obsidian vault check (0ms-5ms when unchanged)
+    # Fast hash-gated Obsidian vault check (<5ms when unchanged)
     sync_vault_to_store(store, cfg.vault_dir)
 
     conv_id = str(payload.get("conversationId") or "")
@@ -138,7 +170,6 @@ def handle_pre_invocation(
         used_chars += len(line) + 1
         return True
 
-    # 1. Workspace-scoped active rules/decisions on first turn of a session
     initial_steps = int(payload.get("initialNumSteps") or 0)
     if project_name and initial_steps <= 2:
         proj_hits = store.search_memories("", project=project_name, limit=4, budget_chars=max_chars)
@@ -146,14 +177,12 @@ def handle_pre_invocation(
             line = f"- [{rec['kind']}|{rec['project']}] {rec['title']}: {_compact(rec['body'], 220)}"
             try_add(rec["id"], line)
 
-    # 2. Prompt-matched curated memories (highest priority)
     mem_hits = store.search_memories(prompt, limit=4, budget_chars=max_chars)
     for rec in mem_hits:
         proj_tag = f"|{rec['project']}" if rec.get("project") else ""
         line = f"- [{rec['kind']}{proj_tag}] {rec['title']}: {_compact(rec['body'], 240)}"
         try_add(rec["id"], line)
 
-    # 3. Prompt-matched history (only if budget remains and curated hits < 3)
     if len(lines) < 3 and used_chars < max_chars - 240:
         hist_hits = store.search_history(prompt, limit=3, budget_chars=900)
         for h in hist_hits:
@@ -169,8 +198,8 @@ def handle_pre_invocation(
 
     _save_injected_ids(state_path, already_injected | newly_injected)
 
-    header = "[OmniBrain Auto-Recall | 0-token local memory]"
-    footer = "(Call omnibrain memory_search/history_search only if deeper detail is needed; save durable decisions via memory_save.)"
+    header = "[Mnemik Auto-Recall | 0-token local memory]"
+    footer = "(Call mnemik memory_search/history_search only if deeper detail is needed; save durable decisions via memory_save.)"
     block = "\n".join([header, *lines, footer])
 
     return {
@@ -191,7 +220,7 @@ def handle_stop(
     cfg: BrainConfig | None = None,
     store: BrainStore | None = None,
 ) -> dict[str, Any]:
-    """Incrementally index the just-finished conversation and Obsidian vault with 0 LLM tokens."""
+    """Incrementally index the just-finished conversation, capture explicit #remember tags, and sync Obsidian."""
     reason = str(payload.get("terminationReason") or "")
     if reason == "USER_CANCELED" or payload.get("fullyIdle") is False:
         return {"decision": "allow"}
@@ -199,13 +228,19 @@ def handle_stop(
     cfg = cfg or load_config()
     store = store or BrainStore(cfg.db_path, cfg.notes_dir, cfg.vault_dir)
 
-    # 1. Index only the active conversation's transcript & artifacts (<20ms)
     conv_id = str(payload.get("conversationId") or "").strip()
     transcript_raw = str(payload.get("transcriptPath") or "").strip()
     artifact_raw = str(payload.get("artifactDirectoryPath") or "").strip()
     ws = _detect_workspace(payload)
     ws_str = str(ws) if ws else ""
+    project_name = ws.name if ws else ""
 
+    # 1. Capture explicit #remember / #hatirla / #kural tags with 0 LLM tokens
+    last_input = str(payload.get("lastUserInput") or "")
+    if last_input:
+        _capture_explicit_remember(store, last_input, project_name)
+
+    # 2. Index only the active conversation's transcript & artifacts (<20ms)
     if conv_id and (transcript_raw or artifact_raw):
         index_single_conversation(
             store,
@@ -215,11 +250,11 @@ def handle_stop(
             workspace=ws_str,
         )
 
-    # 2. Index active workspace docs (STATE.md, ARCHITECTURE.md, README.md) if present
+    # 3. Index active workspace docs (STATE.md, ARCHITECTURE.md, README.md) if present
     if ws and ws.is_dir():
         index_single_project_root(store, ws)
 
-    # 3. Sync any Obsidian edits back into SQLite
+    # 4. Sync any Obsidian edits/deletions back into SQLite
     sync_vault_to_store(store, cfg.vault_dir)
 
     return {"decision": "allow"}
