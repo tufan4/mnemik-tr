@@ -95,6 +95,12 @@ Takeout konuşmaları altı saatlik boşluklarda ayrılır. Google aramalarında
 
 **Dizin tam yedek değildir.** Metinler kısalabilir ve filtrelenebilir. Özgün medya, indirdiğiniz arşivler ve tüm konuşmalar için ayrı bir yedek tutun. Aynı dosyayı tekrar aktarmak sabit kimlikleri günceller. Kaynaktan kaldırılan içerik dizinden kendiliğinden temizlenmez.
 
+## Otomatik hatırlatma kapısı ve prompt bazlı anahtar
+
+`PreInvocation` kancası yalnızca istatistiksel olarak ilgili notları enjekte eder: not, prompttaki kavramların (IDF ağırlıklı) en az %35'ini ve en az 2 farklı kavramı kapsamalı; ayrıca tüm canlı hafıza havuzunun ortalamasından en az bir standart sapma yukarıda puan almalıdır. Tesadüfi tek kelime çakışması hiçbir şey enjekte etmez.
+
+Geçmiş bağlam olmadan tamamen özgün çalışmak için promptu `beyni kullanma` (veya `no brain`) ile başlatın. Hatırlatma yalnızca **o çalışma klasörü ve konuşma** için sessizleşir, klasör belgeleri indekslenmez; `beyni kullan` (veya `brain on`) gönderene kadar sürer. Diğer klasörler ve konuşmalar etkilenmez.
+
 ## Gizlilik
 
 - Mnemik kendiliğinden Google’a, sosyal ağlara, geliştiriciye veya bir analiz servisine veri göndermez. Kurulum için Git kullandığınızda depo sağlayıcısıyla bağlantı kurulur.

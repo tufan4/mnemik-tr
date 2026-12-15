@@ -471,5 +471,59 @@ class MnemikTests(unittest.TestCase):
         )
 
 
+class HookGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = BrainStore(self.root / "memory.sqlite3", self.root / "notes", self.root / "vault")
+        self.cfg = BrainConfig(home=self.root, max_inject_chars=1200)
+        self.ws_a = self.root / "proj_a"
+        self.ws_b = self.root / "proj_b"
+        self.ws_a.mkdir()
+        self.ws_b.mkdir()
+        for title, body, kind in [
+            ("Havit mikrofon DSP cakismasi", "Havit H2002P mikrofon kisilmasi equalizer APO cakisiyor.", "fix"),
+            ("Binance scalp terminal", "FastAPI websocket order flow tarayici.", "project"),
+            ("Video render hatti", "Blender DaVinci ffmpeg nvenc render.", "project"),
+            ("Obsidian kasa senkron", "Kasa notlari sqlite ile esitlenir.", "decision"),
+            ("Parfum muadil fikri", "Evde muadil parfum uretimi dusuk sermaye.", "note"),
+        ]:
+            self.store.save_memory(title=title, body=body, kind=kind, project="t")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _turn(self, text: str, ws: Path, conv: str = "c1") -> dict:
+        return handle_pre_invocation(
+            {"invocationNum": 0, "lastUserInput": text, "conversationId": conv, "workspacePaths": [str(ws)], "initialNumSteps": 9},
+            cfg=self.cfg,
+            store=self.store,
+        )
+
+    def test_z_score_and_coverage_gate_blocks_coincidental_overlap(self) -> None:
+        # One generic overlapping word must not trigger recall
+        self.assertEqual(self._turn("bu hooklar tutarli degil render hakkinda ne dusunuyorsun", self.ws_a, "g1"), {})
+        # Strong multi-concept match is injected
+        hit = self._turn("Havit mikrofon DSP cakismasi nasil cozulmustu", self.ws_a, "g2")
+        self.assertIn("Havit mikrofon", hit["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_brain_off_directive_scoped_to_workspace_and_conversation(self) -> None:
+        q = "Havit mikrofon DSP cakismasi nasil cozulmustu"
+        off = self._turn("Beyni kullanma, sifirdan ozgun bir motor yazalim", self.ws_a, "n1")
+        self.assertIn("Beyin KAPALI", off["injectSteps"][0]["systemMessage"]["systemMessage"])
+        # Same workspace + conversation: recall stays silent
+        self.assertEqual(self._turn(q, self.ws_a, "n1"), {})
+        # Different conversation: unaffected
+        self.assertIn("injectSteps", self._turn(q, self.ws_a, "n2"))
+        # Same conversation but a different folder: unaffected
+        self.assertIn("injectSteps", self._turn(q, self.ws_b, "n1"))
+        # Re-enable
+        on = self._turn("beyni kullan", self.ws_a, "n1")
+        self.assertIn("Beyin ACIK", on["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn(
+            "injectSteps", self._turn("Binance scalp terminal FastAPI websocket nasil calisiyordu", self.ws_a, "n1")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,65 @@ def rank(item, query):
     return (len(words & (title | body)), len(words & title), importance(item), item["updated_at"])
 
 
+def gate(store, items, query, *, z=1.0, min_coverage=0.35, min_terms=2, limit=3):
+    """Statistical relevance gate for automatic (hook) recall.
+
+    Each memory gets an IDF-weighted term score (title/project/tags count double).
+    A candidate is injected only if it
+      1. covers >= min_coverage of the query's IDF mass and >= min_terms distinct
+         concepts (single-concept queries need a title/project/tag hit), AND
+      2. scores >= mean + z * stddev of the whole live memory pool (a real outlier,
+         not a coincidental one-word overlap).
+    Flat/noisy score distributions therefore inject nothing.
+    """
+    alias = {w: min(g) for g in concepts(store.db_path.parent) for w in g}
+
+    def norm(text):
+        return {alias.get(w, w) for w in terms(text)}
+
+    qwords = norm(query)
+    if not qwords or not items:
+        return []
+    pool = [r for r in store.list_memories(limit=1000) if layer(r) != "cold"]
+    pool_terms = [norm(" ".join([r["title"], r["project"], *r["tags"], r["body"]])) for r in pool]
+    df = Counter(w for t in pool_terms for w in t)
+    n = max(1, len(pool))
+    idf = {w: 1 + math.log((n + 1) / (df[w] + 1)) for w in qwords}
+    total = sum(idf.values())
+
+    def has(word, bag):
+        # exact stem match, or a shared >=4-char prefix (covers Turkish suffix variants: limit/limiti)
+        return word in bag or (
+            len(word) >= 4 and any(len(t) >= 4 and (t.startswith(word) or word.startswith(t)) for t in bag)
+        )
+
+    def score(rec):
+        head = norm(" ".join([rec["title"], rec["project"], *rec["tags"]]))
+        every = head | norm(rec["body"])
+        hit = {w for w in qwords if has(w, every)}
+        in_head = {w for w in hit if has(w, head)}
+        raw = sum(idf[w] * (2 if w in in_head else 1) for w in hit)
+        return raw, sum(idf[w] for w in hit) / total, len(hit), bool(in_head)
+
+    pool_scores = [score(r)[0] for r in pool]
+    mean = sum(pool_scores) / len(pool_scores) if pool_scores else 0.0
+    sd = math.sqrt(sum((s - mean) ** 2 for s in pool_scores) / len(pool_scores)) if pool_scores else 0.0
+    need_terms = min(min_terms, len(qwords))
+
+    kept = []
+    for rec in items:
+        raw, coverage, hits, in_head = score(rec)
+        if hits < need_terms or coverage < min_coverage:
+            continue
+        if len(qwords) == 1 and not in_head:
+            continue
+        if len(pool_scores) >= 3 and sd > 0 and raw < mean + z * sd:
+            continue
+        kept.append((raw, rec))
+    kept.sort(key=lambda pair: -pair[0])
+    return [rec for _, rec in kept[:limit]]
+
+
 def related(store, record_id):
     """Compare local concept vectors with inverse document frequency weights."""
     seed = store.get_memory(record_id)

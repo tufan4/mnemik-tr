@@ -11,8 +11,9 @@ from typing import Any
 
 from .config import BrainConfig, load_config
 from .indexer import index_single_conversation, index_single_project_root
-from .recall import meter
+from .recall import gate, meter
 from .store import BrainStore
+from .textnorm import fold_tr
 from .vault import sync_vault_to_store
 
 _TRIVIAL_PROMPTS = frozenset(
@@ -106,6 +107,57 @@ def _save_injected_ids(state_path: Path, ids: set[str]) -> None:
         pass
 
 
+# Per-prompt brain switch: a prompt that STARTS with this directive disables all automatic
+# recall for the same workspace + conversation (original-work mode) until re-enabled.
+_BRAIN_OFF_RE = re.compile(
+    r"^\W{0,3}(?:beyni?\s+(?:kullanma|kapat|kapali)|beyin\s+yok|beyinsiz|no[\s_-]?brain|brain\s+off)\b"
+)
+_BRAIN_ON_RE = re.compile(r"^\W{0,3}(?:beyni?\s+(?:kullan|ac|acik)|brain\s+on)\b")
+
+
+def _brain_directive(prompt: str) -> str:
+    head = fold_tr(prompt)[:60].strip()
+    if _BRAIN_OFF_RE.match(head):
+        return "off"
+    if _BRAIN_ON_RE.match(head):
+        return "on"
+    return ""
+
+
+def _nobrain_file(cfg: BrainConfig, payload: dict[str, Any]) -> Path:
+    return _state_file(cfg, payload).with_name(
+        "nobrain_" + _state_file(cfg, payload).name
+    )
+
+
+def _nobrain_active(cfg: BrainConfig, payload: dict[str, Any]) -> bool:
+    path = _nobrain_file(cfg, payload)
+    if not path.exists():
+        return False
+    ws = _detect_workspace(payload)
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8")).get("workspace", "")
+    except (OSError, ValueError):
+        return False
+    return not (saved and ws and str(ws) != saved)
+
+
+def _set_nobrain(cfg: BrainConfig, payload: dict[str, Any], enabled: bool) -> None:
+    path = _nobrain_file(cfg, payload)
+    try:
+        if enabled:
+            ws = _detect_workspace(payload)
+            path.write_text(json.dumps({"workspace": str(ws) if ws else ""}), encoding="utf-8")
+        elif path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _notice(text: str) -> dict[str, Any]:
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}], "terminationBehavior": ""}
+
+
 def _compact(text: str, max_len: int) -> str:
     flat = _SPACE_RE.sub(" ", text or "").strip()
     if len(flat) <= max_len:
@@ -155,6 +207,20 @@ def handle_pre_invocation(
         return {}
 
     cfg = cfg or load_config()
+
+    directive = _brain_directive(prompt)
+    if directive == "off":
+        _set_nobrain(cfg, payload, True)
+        return _notice(
+            "[Mnemik | Beyin KAPALI] Bu klasor/konusma icin hafiza kullanma: memory_search/history_search "
+            "cagirma, eski notlara dayanma; sifirdan ozgun calis. Acmak icin: 'beyni kullan'."
+        )
+    if directive == "on":
+        _set_nobrain(cfg, payload, False)
+        return _notice("[Mnemik | Beyin ACIK] Hafiza tekrar kullanilabilir.")
+    if _nobrain_active(cfg, payload):
+        return {}
+
     if not cfg.auto_recall:
         return {}
 
@@ -189,14 +255,16 @@ def handle_pre_invocation(
     initial_steps = int(payload.get("initialNumSteps") or 0)
     if project_name and initial_steps <= 2:
         proj_hits = store.search_memories(
-            "", project=project_name, limit=4, budget_chars=max_chars, active_only=True, semantic=False
+            "", project=project_name, limit=2, budget_chars=max_chars, active_only=True, semantic=False
         )
         for rec in proj_hits:
             line = f"- [{rec['kind']}|{rec['project']}] {rec['title']}: {_compact(rec['body'], 220)}"
             try_add(rec["id"], line)
 
-    mem_hits = store.search_memories(
-        prompt, limit=4, budget_chars=max_chars, active_only=True, semantic=False
+    mem_hits = gate(
+        store,
+        store.search_memories(prompt, limit=12, budget_chars=max_chars * 4, active_only=True, semantic=False),
+        prompt,
     )
     for rec in mem_hits:
         proj_tag = f"|{rec['project']}" if rec.get("project") else ""
@@ -261,7 +329,8 @@ def handle_stop(
         )
 
     # 3. Index active workspace docs (STATE.md, ARCHITECTURE.md, README.md) if present
-    if ws and ws.is_dir():
+    #    (skipped while the brain is switched off for this workspace/conversation)
+    if ws and ws.is_dir() and not _nobrain_active(cfg, payload):
         index_single_project_root(store, ws)
 
     # 4. Sync any Obsidian edits/deletions back into SQLite
