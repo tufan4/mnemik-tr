@@ -4,27 +4,28 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .config import BrainConfig
+from .live import index_rollout, refresh_exports
 from .store import BrainStore, utc_now
-from .vault import export_all_memories_to_vault, sync_vault_to_store
+from .takeout import redact_sensitive
+from .vault import sync_vault_to_store
 
 
 def _iso_from_mtime(path: Path) -> str:
     try:
-        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     except OSError:
         return utc_now()
 
 
-def _extract_transcript_text(path: Path, max_chars: int = 24000) -> tuple[str, str]:
+def _extract_transcript_text(path: Path) -> tuple[str, str]:
     """Read compact transcript.jsonl extracting user requests and final model text."""
     first_user = ""
     parts: list[str] = []
-    total = 0
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -40,7 +41,12 @@ def _extract_transcript_text(path: Path, max_chars: int = 24000) -> tuple[str, s
                 if not isinstance(content, str) or not content.strip():
                     continue
                 if step_type == "USER_INPUT":
-                    clean = content.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
+                    clean = (
+                        content.split("</USER_REQUEST>", 1)[0]
+                        .replace("<USER_REQUEST>", "")
+                        .replace("</USER_REQUEST>", "")
+                        .strip()
+                    )
                     if not first_user and clean:
                         first_user = clean.splitlines()[0][:140]
                     chunk = f"[USER] {clean[:1500]}"
@@ -48,13 +54,11 @@ def _extract_transcript_text(path: Path, max_chars: int = 24000) -> tuple[str, s
                     chunk = f"[AI] {content[:1200]}"
                 else:
                     continue
-                parts.append(chunk)
-                total += len(chunk)
-                if total >= max_chars:
-                    break
+                parts.append(redact_sensitive(chunk))
+
     except OSError:
         return "", ""
-    return first_user, "\n".join(parts)
+    return redact_sensitive(first_user), "\n".join(parts)
 
 
 def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
@@ -122,12 +126,22 @@ def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
     brain_dir = ag_root / "brain"
     if brain_dir.is_dir():
         for conv_dir in brain_dir.iterdir():
-            if not conv_dir.is_dir():
+            if not conv_dir.is_dir() or conv_dir.is_symlink():
                 continue
             cid = conv_dir.name
             tr_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            full = tr_path.with_name("transcript_full.jsonl")
+            if full.is_file():
+                tr_path = full
             if tr_path.is_file():
-                first_user, text = _extract_transcript_text(tr_path)
+                key = "transcript:" + str(tr_path)
+                stat = tr_path.stat()
+                sig = f"{stat.st_mtime_ns}/{stat.st_size}"
+                if store.meta(key) == sig:
+                    counts["transcripts"] += 1
+                    first_user, text = "", ""
+                else:
+                    first_user, text = _extract_transcript_text(tr_path)
                 if text:
                     title = titles_by_id.get(cid) or first_user or cid
                     ws = workspaces_by_id.get(cid, "")
@@ -142,6 +156,7 @@ def index_antigravity_root(store: BrainStore, ag_root: Path) -> dict[str, int]:
                         full_path=str(tr_path),
                         updated_at=_iso_from_mtime(tr_path),
                     )
+                    store.set_meta(key, sig)
                     counts["transcripts"] += 1
                     if updated:
                         counts["updated"] += 1
@@ -177,10 +192,16 @@ def index_codex_root(store: BrainStore, codex_root: Path) -> dict[str, int]:
     if not codex_root.is_dir():
         return counts
 
+    for path in (codex_root / "sessions").rglob("*.jsonl"):
+        if path.is_file() and not path.is_symlink():
+            counts["sessions"] += 1
+            counts["updated"] += int(index_rollout(store, codex_root, path))
     idx_file = codex_root / "session_index.jsonl"
     if idx_file.is_file():
         try:
-            for line_no, line in enumerate(idx_file.read_text(encoding="utf-8", errors="replace").splitlines()):
+            for line_no, line in enumerate(
+                idx_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            ):
                 line = line.strip()
                 if not line:
                     continue
@@ -251,7 +272,7 @@ def index_single_conversation(
     artifact_dir: Path | None = None,
     workspace: str = "",
 ) -> dict[str, int]:
-    """Fast incremental index of a single active conversation (used by the zero-idle Stop hook)."""
+    """Fast incremental index of a single active conversation (used by the Stop hook)."""
     counts = {"transcripts": 0, "artifacts": 0, "updated": 0}
     if not conversation_id:
         return counts
@@ -347,8 +368,11 @@ def sync_all(cfg: BrainConfig, store: BrainStore) -> dict[str, Any]:
         report["antigravity"][ag] = index_antigravity_root(store, Path(ag))
     for cx in cfg.codex_roots:
         report["codex"][cx] = index_codex_root(store, Path(cx))
+    report["exports"] = refresh_exports(cfg, store)
     report["projects"] = index_project_roots(store, cfg.project_roots)
     report["vault"] = sync_vault_to_store(store, cfg.vault_dir)
-    export_all_memories_to_vault(store, cfg.vault_dir)
+    from .vault import rebuild_dashboard
+
     store.set_meta("last_sync", utc_now())
+    rebuild_dashboard(store, cfg.vault_dir)
     return report

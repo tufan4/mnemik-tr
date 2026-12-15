@@ -158,10 +158,7 @@ def is_vault_registered(vault_dir: Path, config_path: Path | None = None) -> boo
     if not isinstance(vaults, dict):
         return False
     resolved_l = str(vault_dir.resolve()).lower()
-    return any(
-        isinstance(v, dict) and str(v.get("path", "")).lower() == resolved_l
-        for v in vaults.values()
-    )
+    return any(isinstance(v, dict) and str(v.get("path", "")).lower() == resolved_l for v in vaults.values())
 
 
 def register_obsidian_vault(vault_dir: Path, config_path: Path | None = None) -> dict[str, Any]:
@@ -172,12 +169,9 @@ def register_obsidian_vault(vault_dir: Path, config_path: Path | None = None) ->
 
     data: dict[str, Any] = {"vaults": {}}
     if target.exists():
-        try:
-            raw = json.loads(target.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(raw, dict):
-                data = raw
-        except ValueError:
-            pass
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise TypeError("Invalid Obsidian config")
 
     vaults = data.setdefault("vaults", {})
     resolved_str = str(vault_dir.resolve())
@@ -186,7 +180,12 @@ def register_obsidian_vault(vault_dir: Path, config_path: Path | None = None) ->
         if isinstance(vinfo, dict):
             existing_path = str(vinfo.get("path", ""))
             if existing_path.lower() == resolved_str.lower():
-                return {"status": "already_registered", "vault_id": vid, "path": resolved_str, "config": str(target)}
+                return {
+                    "status": "already_registered",
+                    "vault_id": vid,
+                    "path": resolved_str,
+                    "config": str(target),
+                }
 
     vault_id = hashlib.sha1(resolved_str.encode("utf-8")).hexdigest()[:16]
     vaults[vault_id] = {
@@ -206,21 +205,14 @@ def write_memory_to_vault(vault_dir: Path, rec: dict[str, Any]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
 
     record_id = rec["id"]
-    short_id = record_id.split("-")[-1][:10]
     target_path = folder / _safe_filename(rec["title"], record_id)
 
-    for sub in KIND_FOLDERS.values():
-        sub_dir = vault_dir / sub
-        if not sub_dir.is_dir():
-            continue
-        for candidate in sub_dir.glob("*.md"):
-            if candidate == target_path:
-                continue
-            if candidate.stem.endswith(f"({short_id})") or candidate.stem == record_id:
-                try:
-                    candidate.unlink()
-                except OSError:
-                    pass
+    if target_path.exists():
+        meta, _ = _parse_frontmatter(target_path.read_text(encoding="utf-8"))
+        if meta.get("id") != record_id:
+            raise ValueError("Occupied vault path, kept original")
+    if not target_path.resolve().is_relative_to(vault_dir.resolve()):
+        raise ValueError("Outside vault")
 
     tags = list(rec.get("tags") or [])
     yaml_tags = []
@@ -266,7 +258,9 @@ def write_memory_to_vault(vault_dir: Path, rec: dict[str, Any]) -> Path:
         lines.extend(link_bits)
         lines.append("")
 
-    target_path.write_text("\n".join(lines), encoding="utf-8")
+    from .managed import atomic
+
+    atomic(target_path, "\n".join(lines).encode("utf-8"))
     return target_path
 
 
@@ -278,20 +272,22 @@ def _ensure_project_hub(vault_dir: Path, project: str) -> None:
     hub = vault_dir / KIND_FOLDERS["project"] / f"Project - {safe_proj}.md"
     if hub.exists():
         return
-    content = "\n".join([
-        "---",
-        "mnemik_generated: project_hub",
-        f"project: {_yaml_quote(project)}",
-        "tags: [project-hub]",
-        "---",
-        "",
-        f"# Project: {project}",
-        "",
-        f"Backlinks in Obsidian show all Mnemik rules, decisions, and fixes linked to `{project}`.",
-        "",
-        f"Back to [[{DASHBOARD_NAME[:-3]}]].",
-        "",
-    ])
+    content = "\n".join(
+        [
+            "---",
+            "mnemik_generated: project_hub",
+            f"project: {_yaml_quote(project)}",
+            "tags: [project-hub]",
+            "---",
+            "",
+            f"# Project: {project}",
+            "",
+            f"Backlinks in Obsidian show all Mnemik rules, decisions, and fixes linked to `{project}`.",
+            "",
+            f"Back to [[{DASHBOARD_NAME[:-3]}]].",
+            "",
+        ]
+    )
     hub.write_text(content, encoding="utf-8")
 
 
@@ -317,15 +313,26 @@ def rebuild_dashboard(store: BrainStore, vault_dir: Path) -> Path:
         "",
         "# Mnemik Kontrol Paneli",
         "",
-        f"> **Aktif Hafıza:** `{st['active_memories']}` | "
-        f"**Emekli:** `{st['retired_memories']}` | "
-        f"**Kural Bütçesi:** `{st['active_rules_chars']}` karakter | "
-        f"**İndeksli Geçmiş:** `{sum(st['history_by_source'].values())}` kayıt",
+        (
+            f"> **Aktif Hafıza:** `{st['active_memories']}` | "
+            f"**Emekli:** `{st['retired_memories']}` | "
+            f"**Kural Bütçesi:** `{st['active_rules_chars']}` karakter | "
+            f"**İndeksli Geçmiş:** `{sum(st['history_by_source'].values())}` kayıt"
+        ),
         "",
-        "`06-Inbox/` klasörüne yeni not yazabilir, mevcut notları düzenleyebilir veya silebilirsiniz — Mnemik bir sonraki sorunuzda **0 LLM token** ile SQLite FTS5 hafızasına otomatik aktarır.",
+        "06-Inbox içinde not düzenleyin. Bağlı MCP sunucusu değişiklikleri yerel olarak denetler.",
         "",
     ]
 
+    from .recall import usage
+
+    lines.append("## Son çıktı hacmi (UTC)")
+    lines.append("Yaklaşık değerlerdir. İstemci girdilerini ve sağlayıcı ücretlerini kapsamaz.")
+    for item in usage(store)[:10]:
+        lines.append(
+            f"- {item['day']} · {item['channel']} · {item['chars']} chars · ~{item['rough_tokens']} tokens"
+        )
+    lines.append("")
     if projects:
         lines.append("## Projeler")
         for p in sorted(projects, key=str.lower):
@@ -355,7 +362,13 @@ def rebuild_dashboard(store: BrainStore, vault_dir: Path) -> Path:
         lines.append("")
 
     dash = vault_dir / DASHBOARD_NAME
-    dash.write_text("\n".join(lines), encoding="utf-8")
+    if dash.is_symlink():
+        return dash
+    if dash.exists() and "generated: dashboard" not in dash.read_text(encoding="utf-8")[:200]:
+        return dash
+    from .managed import atomic
+
+    atomic(dash, "\n".join(lines).encode("utf-8"))
     return dash
 
 
@@ -393,13 +406,16 @@ def sync_vault_to_store(store: BrainStore, vault_dir: Path) -> dict[str, int]:
         rel_parts = md.relative_to(vault_dir).parts
         if any(p.startswith(".") for p in rel_parts):
             continue
-        if md.name == DASHBOARD_NAME:
+        if (
+            md.name == DASHBOARD_NAME
+            or md.is_symlink()
+            or not md.resolve().is_relative_to(vault_dir.resolve())
+        ):
             continue
-        if md.stat().st_size > 256_000:
-            continue
-
         rel_str = "/".join(rel_parts)
         present_rel_paths.add(rel_str)
+        if md.stat().st_size > 256_000:
+            continue
         counts["scanned"] += 1
         try:
             raw = md.read_text(encoding="utf-8", errors="replace")
@@ -440,12 +456,22 @@ def sync_vault_to_store(store: BrainStore, vault_dir: Path) -> dict[str, int]:
         if not rec_id:
             rec_id = "obs-" + hashlib.sha1(rel_str.encode("utf-8")).hexdigest()[:10]
 
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", rec_id):
+            continue
+        previous = store.get_memory(rec_id)
+        if previous and previous["status"] != "active":
+            continue
         tags_raw = meta.get("tags") or []
         tags = [str(t).strip() for t in tags_raw if str(t).strip() and str(t).strip().lower() != kind]
         project = str(meta.get("project") or "").strip()
-        supersedes = str(meta.get("supersedes") or "").strip()
+        # A pasted Markdown file cannot silently retire a different decision.
+        supersedes = previous["supersedes"] if previous else ""
 
-        is_existing = store.get_memory(rec_id) is not None
+        is_existing = previous is not None
+        if previous and previous["source"].startswith("obsidian:"):
+            old = previous["source"].split(":", 1)[1]
+            if old != rel_str and (vault_dir / old).is_file():
+                continue
         store.save_memory(
             title=title,
             body=body,

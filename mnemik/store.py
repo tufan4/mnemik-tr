@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
+import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
+from . import recall
 from .textnorm import build_fts_query, normalize_for_index
 from .vault import rebuild_dashboard, write_memory_to_vault
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 SCHEMA_SQL = """
@@ -69,6 +73,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day TEXT, channel TEXT, calls INTEGER, chars INTEGER, PRIMARY KEY(day, channel)
+);
 CREATE TABLE IF NOT EXISTS sync_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -85,10 +92,24 @@ class BrainStore:
         self.notes_dir = Path(notes_dir) if notes_dir else (self.db_path.parent / "notes")
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         self.vault_dir = Path(vault_dir) if vault_dir else (self.db_path.parent / "vault")
+        self._local = threading.local()
         self._init_db()
 
     @contextmanager
+    def batch(self):
+        """Reuse a connection within a bounded index batch on this thread."""
+        with self._connect() as con:
+            self._local.con = con
+            try:
+                yield
+            finally:
+                del self._local.con
+
+    @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        if hasattr(self._local, "con"):
+            yield self._local.con
+            return
         con = sqlite3.connect(str(self.db_path), timeout=5.0)
         con.row_factory = sqlite3.Row
         try:
@@ -144,13 +165,22 @@ class BrainStore:
         mirror_to_vault: bool = True,
     ) -> dict[str, Any]:
         """Save or update a structured memory and optionally retire a superseded record."""
+        if record_id and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", record_id):
+            raise ValueError("Unsafe record id")
+        if record_id and record_id == supersedes.strip():
+            raise ValueError("Cannot supersede self")
         kind_clean = kind.strip().lower()
         if kind_clean not in {"rule", "decision", "fix", "project", "note"}:
             kind_clean = "note"
         now = utc_now()
+        possible = [
+            i
+            for i in recall.conflicts(self, title, body, project, kind_clean)
+            if i not in (supersedes, record_id)
+        ]
         tags_list = [t.strip() for t in (tags or []) if t and t.strip()]
         if not record_id:
-            digest = hashlib.sha1(f"{kind_clean}:{title}:{time.time_ns()}".encode("utf-8")).hexdigest()[:10]
+            digest = hashlib.sha1(f"{kind_clean}:{title}:{time.time_ns()}".encode()).hexdigest()[:10]
             record_id = f"{kind_clean}-{digest}"
 
         with self._connect() as con:
@@ -212,7 +242,7 @@ class BrainStore:
                     if row:
                         retired_rec = self._row_to_memory(row)
                         self._write_markdown_mirror(retired_rec)
-                        if mirror_to_vault:
+                        if mirror_to_vault and not retired_rec["source"].startswith("obsidian:"):
                             write_memory_to_vault(self.vault_dir, retired_rec)
 
         rec = {
@@ -229,6 +259,7 @@ class BrainStore:
             "updated_at": now,
             "verified_at": now,
             "retired": retired,
+            "possible_conflicts": possible,
         }
         self._write_markdown_mirror(rec)
         if mirror_to_vault:
@@ -294,7 +325,9 @@ class BrainStore:
             row = con.execute("SELECT * FROM memories WHERE id = ?", (record_id,)).fetchone()
             return self._row_to_memory(row) if row else None
 
-    def list_memories(self, *, status: str = "active", kind: str = "", project: str = "", limit: int = 200) -> list[dict[str, Any]]:
+    def list_memories(
+        self, *, status: str = "active", kind: str = "", project: str = "", limit: int = 200
+    ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 1000))
         clauses: list[str] = []
         params: list[Any] = []
@@ -336,6 +369,9 @@ class BrainStore:
         kind: str = "",
         project: str = "",
         include_retired: bool = False,
+        active_only: bool = False,
+        deep: bool = False,
+        semantic: bool = True,
         limit: int = 8,
         budget_chars: int = 4000,
     ) -> list[dict[str, Any]]:
@@ -346,6 +382,8 @@ class BrainStore:
         where_clauses = []
         if not include_retired:
             where_clauses.append("m.status = 'active'")
+        if not deep and not include_retired:
+            where_clauses.append("NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value='cold')")
         if kind.strip():
             where_clauses.append("m.kind = ?")
             params.append(kind.strip().lower())
@@ -358,28 +396,35 @@ class BrainStore:
         with self._connect() as con:
             if not fts_q:
                 sql = f"SELECT m.* FROM memories m WHERE 1=1 {where_sql} ORDER BY m.updated_at DESC LIMIT ?"
-                rows = con.execute(sql, [*params, limit]).fetchall()
+                rows = con.execute(sql, [*params, 500]).fetchall()
             else:
                 sql = f"""
-                    SELECT m.*, bm25(memories_fts, 4.0, 1.5, 2.0, 2.5) AS rank
-                    FROM memories_fts f
-                    JOIN memories m ON m.id = f.id
-                    WHERE memories_fts MATCH ? {where_sql}
-                    ORDER BY rank ASC, m.updated_at DESC
-                    LIMIT ?
+                    SELECT m.*, bm25(memories_fts, 0, 4, 1.5, 2, 2.5) AS rank
+                    FROM memories_fts f JOIN memories m ON m.id = f.id
+                    WHERE memories_fts MATCH ? {where_sql} ORDER BY rank LIMIT 100
                 """
-                rows = con.execute(sql, [fts_q, *params, limit]).fetchall()
+                extra = recall.expand(query, self.db_path.parent) if semantic else ""
+                if extra:
+                    fts_q = f"({fts_q}) OR ({build_fts_query(extra)})"
+                rows = con.execute(sql, [fts_q, *params]).fetchall()
 
-        results: list[dict[str, Any]] = []
-        used = 0
-        for row in rows:
-            item = self._row_to_memory(row)
-            body = item["body"]
-            if used + len(body) > budget_chars and results:
+        candidates = [self._row_to_memory(row) for row in rows]
+        results = []
+        for item in sorted(candidates, key=lambda r: recall.rank(r, query), reverse=True):
+            item["layer"] = recall.layer(item)
+            if active_only and item["layer"] != "active":
+                continue
+            item["importance"] = recall.importance(item)
+            item["title"] = item["title"][: max(1, min(300, budget_chars // 2))]
+            room = budget_chars - len(item["title"])
+            if room < 1 or len(results) >= limit:
                 break
-            if len(body) > budget_chars:
-                item["body"] = body[: max(200, budget_chars - 20)] + "... [truncated]"
-            used += len(item["title"]) + len(item["body"])
+            item["body"] = (
+                item["body"][: min(room, max(320, budget_chars // 2))]
+                if len(candidates) > 1
+                else item["body"][:room]
+            )
+            budget_chars -= len(item["body"]) + len(item["title"])
             results.append(item)
         return results
 
@@ -398,10 +443,18 @@ class BrainStore:
     ) -> bool:
         """Incrementally upsert an indexed history item; returns True if inserted/updated."""
         body_clean = body.strip()
-        snippet = body_clean[:1200]
-        content_hash = hashlib.sha1(f"{title}\n{workspace}\n{body_clean[:20000]}".encode("utf-8", errors="ignore")).hexdigest()
+        snippet = body_clean[-1200:] if source_client in {"codex", "antigravity"} else body_clean[:1200]
+        content_hash = hashlib.sha1(
+            (
+                f"{title}\n{workspace}\n{body_clean}\n{snippet}"
+                if source_client in {"codex", "antigravity"}
+                else f"{title}\n{workspace}\n{body_clean}"
+            ).encode("utf-8", errors="ignore")
+        ).hexdigest()
 
         with self._connect() as con:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT content_hash FROM history_items WHERE id = ?", (item_id,)).fetchone()
             if row and row["content_hash"] == content_hash:
                 return False
@@ -434,14 +487,19 @@ class BrainStore:
                     content_hash,
                 ),
             )
-            con.execute("DELETE FROM history_fts WHERE id = ?", (item_id,))
+            if row:
+                con.execute("DELETE FROM history_fts WHERE id = ?", (item_id,))
             con.execute(
                 "INSERT INTO history_fts (id, title, workspace, body) VALUES (?, ?, ?, ?)",
                 (
                     item_id,
                     normalize_for_index(title[:300]),
                     normalize_for_index(workspace[:300]),
-                    normalize_for_index(body_clean[:30000]),
+                    normalize_for_index(
+                        body_clean
+                        if len(body_clean) <= 30000
+                        else body_clean[:10000] + "\n" + body_clean[-20000:]
+                    ),
                 ),
             )
             return True
@@ -451,6 +509,7 @@ class BrainStore:
         query: str,
         *,
         source_client: str = "",
+        deep: bool = False,
         limit: int = 8,
         budget_chars: int = 4500,
     ) -> list[dict[str, Any]]:
@@ -462,11 +521,14 @@ class BrainStore:
         if source_client.strip():
             where_sql = " AND h.source_client = ?"
             params.append(source_client.strip())
+        elif not deep:
+            where_sql = """ AND h.source_client IN ('codex','antigravity','project_doc')
+                AND julianday(h.updated_at) >= julianday('now','-180 days')"""
 
         with self._connect() as con:
             if not fts_q:
                 rows = con.execute(
-                    f"SELECT h.*, '' AS matched_excerpt FROM history_items h WHERE 1=1 {where_sql} ORDER BY h.updated_at DESC LIMIT ?",
+                    f"SELECT h.*, '' AS matched_excerpt FROM history_items h WHERE 1=1 {where_sql} ORDER BY julianday(h.updated_at) DESC LIMIT ?",
                     [*params, limit],
                 ).fetchall()
             else:
@@ -474,11 +536,11 @@ class BrainStore:
                     f"""
                     SELECT h.*,
                            snippet(history_fts, 3, '', '', '...', 36) AS matched_excerpt,
-                           bm25(history_fts, 4.0, 2.0, 1.0) AS rank
+                           bm25(history_fts, 0, 4.0, 2.0, 1.0) AS rank
                     FROM history_fts f
                     JOIN history_items h ON h.id = f.id
                     WHERE history_fts MATCH ? {where_sql}
-                    ORDER BY rank ASC, h.updated_at DESC
+                    ORDER BY rank / (1 + max(0, coalesce(julianday('now') - julianday(h.updated_at), 0))/365.0), h.updated_at DESC
                     LIMIT ?
                     """,
                     [fts_q, *params, limit],
@@ -489,22 +551,30 @@ class BrainStore:
         for row in rows:
             excerpt = (row["matched_excerpt"] or "").strip()
             snippet = excerpt if len(excerpt) >= 24 else (row["snippet"] or "")
-            if used + len(snippet) > budget_chars and results:
+            room = budget_chars - used - len(row["title"])
+            if room < 1:
                 break
-            if len(snippet) > 900:
-                snippet = snippet[:900] + "..."
+            snippet = snippet[: min(900, room)]
             used += len(row["title"]) + len(snippet)
-            results.append({
-                "id": row["id"],
-                "source_client": row["source_client"],
-                "conversation_id": row["conversation_id"],
-                "title": row["title"],
-                "workspace": row["workspace"],
-                "updated_at": row["updated_at"],
-                "full_path": row["full_path"],
-                "snippet": snippet,
-            })
+            results.append(
+                {
+                    "id": row["id"],
+                    "source_client": row["source_client"],
+                    "conversation_id": row["conversation_id"],
+                    "title": row["title"],
+                    "workspace": row["workspace"],
+                    "updated_at": row["updated_at"],
+                    "full_path": row["full_path"],
+                    "snippet": snippet,
+                    "tail": not fts_q and row["source_client"] in {"codex", "antigravity"},
+                }
+            )
         return results
+
+    def meta(self, key):
+        with self._connect() as con:
+            row = con.execute("SELECT value FROM sync_meta WHERE key=?", (key,)).fetchone()
+            return row[0] if row else None
 
     def set_meta(self, key: str, value: str) -> None:
         with self._connect() as con:

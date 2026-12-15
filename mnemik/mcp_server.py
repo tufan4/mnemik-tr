@@ -1,15 +1,17 @@
-"""Pure-stdlib JSON-RPC 2.0 MCP Stdio Server for Mnemik (5 ultra-lean tools, zero context bloat)."""
+"""Local stdio memory service. No network clients."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 from typing import Any
 
-from . import __version__
-from .bg_agent import create_background_chat, get_background_chat, list_background_chats
+from . import __version__, recall
 from .config import load_config
 from .indexer import sync_all
+from .live import watch
 from .store import BrainStore
 from .vault import sync_vault_to_store
 
@@ -66,8 +68,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "history_search",
         "description": (
-            "Aktif ve arşivlenmiş yapay zeka sohbet geçmişinde, üretilen artifact dosyalarında "
-            "ve kayıtlı proje dokümanlarında sorgu odaklı kesitlerle arama yapar."
+            "Yakın tarihli sohbetleri ara. Arşiv ve Takeout için deep kullan. "
+            "Boş sorgu son bölümleri getirir. İstemci seçimi için source_client kullan."
         ),
         "inputSchema": {
             "type": "object",
@@ -75,7 +77,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "Aranacak konu, proje veya anahtar kelime."},
                 "source_client": {
                     "type": "string",
-                    "description": "İsteğe bağlı kaynak filtresi: antigravity | codex | project_doc",
+                    "description": "Arşiv dahil belirli kaynak: codex, antigravity, google_search, google_ai_mode, gemini_web, project_doc, text_archive",
                 },
                 "limit": {"type": "integer", "description": "Azami sonuç sayısı (varsayılan 6)."},
             },
@@ -83,36 +85,21 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "bg_chat",
-        "description": (
-            "Ağır görevlerin ana sohbeti kirletmeden asenkron çalışması için arka plan Antigravity sohbeti "
-            "başlatır (create), listeler (list) veya durumunu sorgular (status)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["create", "list", "status"],
-                    "description": "Yapılacak işlem.",
-                },
-                "prompt": {"type": "string", "description": "Başlangıç istemi (action=create için zorunlu)."},
-                "title": {"type": "string", "description": "İsteğe bağlı başlık (action=create için)."},
-                "model": {"type": "string", "description": "Model takma adı: flash_lite | flash | pro (varsayılan: flash)."},
-                "conversation_id": {"type": "string", "description": "Sohbet ID (action=status için zorunlu)."},
-            },
-            "required": ["action"],
-        },
-    },
-    {
         "name": "brain_sync",
-        "description": (
-            "Yerel Antigravity/Codex geçmişi ve Obsidian Kasası üzerinde 0-token artımlı yeniden indeksleme "
-            "çalıştırır ve sistem sağlık istatistiklerini döndürür."
-        ),
+        "description": ("Kayıtlı Takeout dahil yerel dosyaları yeniler ve durum bilgisi döndürür."),
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
+
+
+for spec in TOOLS_SPEC:
+    if spec["name"].endswith("_search"):
+        spec["inputSchema"]["properties"].update(
+            {
+                "deep": {"type": "boolean", "description": "Yalnızca istenirse soğuk arşivi dahil et."},
+                "detail": {"type": "boolean", "description": "Odaklı arama için daha uzun alıntı ver."},
+            }
+        )
 
 
 class MnemikMCPServer:
@@ -123,15 +110,19 @@ class MnemikMCPServer:
         self.store = BrainStore(self.cfg.db_path, self.cfg.notes_dir, self.cfg.vault_dir)
 
     def handle_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if (self.cfg.home / "disabled").exists() or not self.cfg.home.is_dir():
+            raise ValueError("Mnemik disconnected")
+        detail = args.get("detail") is True
         if name == "memory_search":
             sync_vault_to_store(self.store, self.cfg.vault_dir)
             rows = self.store.search_memories(
                 str(args.get("query", "")),
                 kind=str(args.get("kind", "")),
                 project=str(args.get("project", "")),
+                deep=args.get("deep") is True,
                 limit=int(args.get("limit", 6)),
             )
-            return {"count": len(rows), "results": rows}
+            return recall.compact(rows, detail, 4000 if detail else 1800)
 
         if name == "memory_save":
             rec = self.store.save_memory(
@@ -142,35 +133,21 @@ class MnemikMCPServer:
                 tags=args.get("tags") if isinstance(args.get("tags"), list) else [],
                 supersedes=str(args.get("supersedes", "")),
             )
-            return {"saved": True, "record": rec}
+            return {
+                "saved": True,
+                "id": rec["id"],
+                "possible_conflicts": rec["possible_conflicts"],
+                "retired": rec["retired"],
+            }
 
         if name == "history_search":
             rows = self.store.search_history(
                 str(args.get("query", "")),
                 source_client=str(args.get("source_client", "")),
+                deep=args.get("deep") is True,
                 limit=int(args.get("limit", 6)),
             )
-            return {"count": len(rows), "results": rows}
-
-        if name == "bg_chat":
-            action = str(args.get("action", "")).strip().lower()
-            if action == "create":
-                prompt = str(args.get("prompt", "")).strip()
-                if not prompt:
-                    return {"ok": False, "error": "prompt is required for action=create"}
-                return create_background_chat(
-                    prompt,
-                    title=str(args.get("title", "")),
-                    model=str(args.get("model", "flash")),
-                )
-            if action == "list":
-                return list_background_chats()
-            if action == "status":
-                cid = str(args.get("conversation_id", "")).strip()
-                if not cid:
-                    return {"ok": False, "error": "conversation_id is required for action=status"}
-                return get_background_chat(cid)
-            return {"ok": False, "error": f"Unknown bg_chat action: {action}"}
+            return recall.compact(rows, detail, 4000 if detail else 1800)
 
         if name == "brain_sync":
             self.cfg = load_config(self.cfg.home)
@@ -210,17 +187,19 @@ class MnemikMCPServer:
             tool_args = params.get("arguments") or {}
             try:
                 result_obj = self.handle_tool_call(tool_name, tool_args)
+                rendered = json.dumps(result_obj, ensure_ascii=False)
+                recall.meter(self.store, "mcp:" + tool_name, len(rendered))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [
-                            {"type": "text", "text": json.dumps(result_obj, ensure_ascii=False, indent=2)}
-                        ],
+                        "content": [{"type": "text", "text": rendered}],
                         "isError": False,
                     },
                 }
             except Exception as exc:  # noqa: BLE001
+                rendered = json.dumps(result_obj, ensure_ascii=False)
+                recall.meter(self.store, "mcp:" + tool_name, len(rendered))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -237,6 +216,21 @@ class MnemikMCPServer:
         }
 
     def run_stdio(self) -> None:
+        stop = threading.Event()
+        thread = threading.Thread(target=watch, args=(self.cfg, self.store, stop), daemon=True)
+        if self.cfg.watch and not os.getenv("MNEMIK_PROBE"):
+            import time
+
+            self.store.set_meta("mcp_started", str(time.time()))
+            thread.start()
+        try:
+            self._listen()
+        finally:
+            stop.set()
+            if thread.is_alive():
+                thread.join(timeout=2)
+
+    def _listen(self):
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:

@@ -12,16 +12,16 @@ reused days later for unrelated topics are never conflated.
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import re
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .store import BrainStore
 from .textnorm import fold_tr
@@ -36,33 +36,57 @@ TARGET_FILENAMES = {
 }
 
 TR_MONTHS = {
-    "oca": 1, "ocak": 1,
-    "sub": 2, "subat": 2,
-    "mar": 3, "mart": 3,
-    "nis": 4, "nisan": 4,
-    "may": 5, "mayis": 5,
-    "haz": 6, "haziran": 6,
-    "tem": 7, "temmuz": 7,
-    "agu": 8, "agustos": 8,
-    "eyl": 9, "eylul": 9,
-    "eki": 10, "ekim": 10,
-    "kas": 11, "kasim": 11,
-    "ara": 12, "aralik": 12,
+    "oca": 1,
+    "ocak": 1,
+    "sub": 2,
+    "subat": 2,
+    "mar": 3,
+    "mart": 3,
+    "nis": 4,
+    "nisan": 4,
+    "may": 5,
+    "mayis": 5,
+    "haz": 6,
+    "haziran": 6,
+    "tem": 7,
+    "temmuz": 7,
+    "agu": 8,
+    "agustos": 8,
+    "eyl": 9,
+    "eylul": 9,
+    "eki": 10,
+    "ekim": 10,
+    "kas": 11,
+    "kasim": 11,
+    "ara": 12,
+    "aralik": 12,
 }
 
 EN_MONTHS = {
-    "jan": 1, "january": 1,
-    "feb": 2, "february": 2,
-    "mar": 3, "march": 3,
-    "apr": 4, "april": 4,
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
     "may": 5,
-    "jun": 6, "june": 6,
-    "jul": 7, "july": 7,
-    "aug": 8, "august": 8,
-    "sep": 9, "sept": 9, "september": 9,
-    "oct": 10, "october": 10,
-    "nov": 11, "november": 11,
-    "dec": 12, "december": 12,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
 }
 
 # Noise titles to skip in Gemini / AI Mode
@@ -79,27 +103,150 @@ _SKIP_GEMINI_EXACT = {
 
 # Low-signal search queries (navigational, one-off utility, generic sites)
 _NOISE_SEARCH_EXACT = {
-    "google", "youtube", "instagram", "twitter", "x", "facebook", "whatsapp",
-    "whatsapp web", "gmail", "translate", "ceviri", "google ceviri", "google translate",
-    "hava durumu", "saat kac", "dolar", "euro", "altin", "sahibinden", "hepsiburada",
-    "trendyol", "n11", "amazon", "netflix", "spotify", "twitch", "kick", "reddit",
-    "linkedin", "github", "chatgpt", "gemini", "claude", "e devlet", "edevlet",
-    "turkiye.gov.tr", "mhrs", "enabiz", "e nabiz", "obs", "meb", "osym", "yks",
-    "haberler", "son dakika", "mac sonucu", "canli skor", "mackolik", "iddaa",
-    "nesine", "bilyoner", "misli", "tutur", "kavbet", "bet", "casino", "slot",
-    "speedtest", "hiz testi", "ip adresim", "what is my ip", "my ip", "maps",
-    "haritalar", "google maps", "yandex", "bing", "wikipedia", "eksisozluk",
-    "eksi sozluk", "donanimhaber", "technopat", "r10", "pinterest", "tiktok",
-    "telegram", "discord", "steam", "epic games", "valorant", "lol", "cs2",
+    "google",
+    "youtube",
+    "instagram",
+    "twitter",
+    "x",
+    "facebook",
+    "whatsapp",
+    "whatsapp web",
+    "gmail",
+    "translate",
+    "ceviri",
+    "google ceviri",
+    "google translate",
+    "hava durumu",
+    "saat kac",
+    "dolar",
+    "euro",
+    "altin",
+    "sahibinden",
+    "hepsiburada",
+    "trendyol",
+    "n11",
+    "amazon",
+    "netflix",
+    "spotify",
+    "twitch",
+    "kick",
+    "reddit",
+    "linkedin",
+    "github",
+    "chatgpt",
+    "gemini",
+    "claude",
+    "e devlet",
+    "edevlet",
+    "turkiye.gov.tr",
+    "mhrs",
+    "enabiz",
+    "e nabiz",
+    "obs",
+    "meb",
+    "osym",
+    "yks",
+    "haberler",
+    "son dakika",
+    "mac sonucu",
+    "canli skor",
+    "mackolik",
+    "iddaa",
+    "nesine",
+    "bilyoner",
+    "misli",
+    "tutur",
+    "kavbet",
+    "bet",
+    "casino",
+    "slot",
+    "speedtest",
+    "hiz testi",
+    "ip adresim",
+    "what is my ip",
+    "my ip",
+    "maps",
+    "haritalar",
+    "google maps",
+    "yandex",
+    "bing",
+    "wikipedia",
+    "eksisozluk",
+    "eksi sozluk",
+    "donanimhaber",
+    "technopat",
+    "r10",
+    "pinterest",
+    "tiktok",
+    "telegram",
+    "discord",
+    "steam",
+    "epic games",
+    "valorant",
+    "lol",
+    "cs2",
 }
 
 _SEARCH_STOPWORDS = {
-    "nedir", "nasil", "neden", "icin", "ile", "ve", "veya", "bir", "bu", "su", "o",
-    "ne", "kac", "en", "iyi", "yeni", "son", "guncel", "ucretsiz", "bedava", "indir",
-    "izle", "oku", "fiyat", "fiyati", "fiyatlari", "online", "turkce", "ingilizce",
-    "ceviri", "anlami", "demek", "kadar", "gore", "olan", "olarak", "daha", "cok",
-    "the", "and", "for", "with", "how", "what", "why", "best", "free", "download",
-    "to", "in", "of", "on", "is", "are", "from", "vs", "2024", "2025", "2026",
+    "nedir",
+    "nasil",
+    "neden",
+    "icin",
+    "ile",
+    "ve",
+    "veya",
+    "bir",
+    "bu",
+    "su",
+    "o",
+    "ne",
+    "kac",
+    "en",
+    "iyi",
+    "yeni",
+    "son",
+    "guncel",
+    "ucretsiz",
+    "bedava",
+    "indir",
+    "izle",
+    "oku",
+    "fiyat",
+    "fiyati",
+    "fiyatlari",
+    "online",
+    "turkce",
+    "ingilizce",
+    "ceviri",
+    "anlami",
+    "demek",
+    "kadar",
+    "gore",
+    "olan",
+    "olarak",
+    "daha",
+    "cok",
+    "the",
+    "and",
+    "for",
+    "with",
+    "how",
+    "what",
+    "why",
+    "best",
+    "free",
+    "download",
+    "to",
+    "in",
+    "of",
+    "on",
+    "is",
+    "are",
+    "from",
+    "vs",
+    "2024",
+    "2025",
+    "2026",
 }
 
 # Sensitive data redaction patterns
@@ -109,7 +256,12 @@ _REDACT_PATTERNS = [
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\b(eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})\b"), "[REDACTED_JWT]"),
     (re.compile(r"(?i)\b(bearer\s+[A-Za-z0-9._-]{20,})\b"), "Bearer [REDACTED_TOKEN]"),
-    (re.compile(r"(?i)(api[_-]?key|token|secret|password|sifre|parola)\s*[:=]\s*['\"]?([^\s'\"]{8,})['\"]?"), r"\1=[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)(api[_-]?key|token|secret|password|sifre|parola)\s*[:=]\s*['\"]?([^\s'\"]{8,})['\"]?"
+        ),
+        r"\1=[REDACTED]",
+    ),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
     (re.compile(r"(?<!\d)(?:\+?90\s?)?0?5\d{2}[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}(?!\d)"), "[REDACTED_PHONE]"),
 ]
@@ -156,11 +308,11 @@ _EN_DATE_RE = re.compile(
 
 @dataclass
 class TakeoutEvent:
-    source_client: str          # gemini_web | google_ai_mode | google_search
-    account: str                # e.g. Takeout2
-    timestamp: datetime         # UTC
-    prompt: str                 # User query / prompt
-    response: str = ""          # AI response (plain text)
+    source_client: str  # gemini_web | google_ai_mode | google_search
+    account: str  # e.g. Takeout2
+    timestamp: datetime  # UTC
+    prompt: str  # User query / prompt
+    response: str = ""  # AI response (plain text)
     conversation_url: str = ""  # Optional Gemini app URL
     source_path: str = ""
 
@@ -181,7 +333,9 @@ class TakeoutSegment:
 class _PlainTextHTMLParser(HTMLParser):
     """Convert HTML snippets into clean plain text while preserving paragraph/code boundaries."""
 
-    _BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
+    _BLOCK_TAGS = frozenset(
+        {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -279,12 +433,14 @@ class _TakeoutHTMLCellParser(HTMLParser):
         body_text = "".join(self._cur_body_lines).replace("\xa0", " ").strip()
         resp_text = "".join(self._cur_response_parts).replace("\xa0", " ").strip()
         if header or body_text:
-            self.cards.append({
-                "header": header,
-                "body": body_text,
-                "response": resp_text,
-                "links": list(self._cur_links),
-            })
+            self.cards.append(
+                {
+                    "header": header,
+                    "body": body_text,
+                    "response": resp_text,
+                    "links": list(self._cur_links),
+                }
+            )
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -392,17 +548,17 @@ class _TakeoutHTMLCellParser(HTMLParser):
 
 def _parse_tz_offset(tz_str: str | None) -> timezone:
     if not tz_str:
-        return timezone.utc
+        return UTC
     s = tz_str.strip().upper()
     if s in {"UTC", "GMT", "Z"}:
-        return timezone.utc
+        return UTC
     if s == "TRT":
         return timezone(timedelta(hours=3))
     m = re.match(r"GMT([+-])(\d{2}):?(\d{2})", s)
     if m:
         sign = 1 if m.group(1) == "+" else -1
         return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3))))
-    return timezone.utc
+    return UTC
 
 
 def parse_timestamp(raw: str) -> datetime | None:
@@ -415,8 +571,8 @@ def parse_timestamp(raw: str) -> datetime | None:
         iso = s.replace("Z", "+00:00")
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
     except ValueError:
         pass
 
@@ -433,7 +589,7 @@ def parse_timestamp(raw: str) -> datetime | None:
             second = int(m.group(6) or 0)
             tz = _parse_tz_offset(m.group(7))
             try:
-                return datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+                return datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(UTC)
             except ValueError:
                 pass
 
@@ -455,7 +611,7 @@ def parse_timestamp(raw: str) -> datetime | None:
                 hour = 0
             tz = _parse_tz_offset(m.group(8))
             try:
-                return datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+                return datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(UTC)
             except ValueError:
                 pass
 
@@ -523,9 +679,7 @@ def _is_search_visit_noise(raw_title: str) -> bool:
         return True
     if folded.startswith("visited ") or "viewed " in folded:
         return True
-    if "google lens" in folded or "reklam" in folded:
-        return True
-    return False
+    return bool("google lens" in folded or "reklam" in folded)
 
 
 def _extract_ai_mode_qa(title: str, resp_text: str) -> tuple[str, str]:
@@ -578,13 +732,15 @@ def parse_json_content(raw_text: str, *, path_hint: str, account: str) -> list[T
             prompt = _clean_prompt_title(src, raw_title)
             if not prompt:
                 continue
-            events.append(TakeoutEvent(
-                source_client=src,
-                account=account,
-                timestamp=ts,
-                prompt=redact_sensitive(prompt),
-                source_path=path_hint,
-            ))
+            events.append(
+                TakeoutEvent(
+                    source_client=src,
+                    account=account,
+                    timestamp=ts,
+                    prompt=redact_sensitive(prompt),
+                    source_path=path_hint,
+                )
+            )
             continue
 
         # Gemini or AI Mode
@@ -614,15 +770,17 @@ def parse_json_content(raw_text: str, *, path_hint: str, account: str) -> list[T
                     conv_url = u
                     break
 
-        events.append(TakeoutEvent(
-            source_client=src,
-            account=account,
-            timestamp=ts,
-            prompt=redact_sensitive(prompt),
-            response=redact_sensitive(resp_text),
-            conversation_url=conv_url,
-            source_path=path_hint,
-        ))
+        events.append(
+            TakeoutEvent(
+                source_client=src,
+                account=account,
+                timestamp=ts,
+                prompt=redact_sensitive(prompt),
+                response=redact_sensitive(resp_text),
+                conversation_url=conv_url,
+                source_path=path_hint,
+            )
+        )
     return events
 
 
@@ -677,13 +835,15 @@ def parse_html_content(raw_html: str, *, path_hint: str, account: str) -> list[T
             prompt = _clean_prompt_title(src, raw_title)
             if not prompt:
                 continue
-            events.append(TakeoutEvent(
-                source_client=src,
-                account=account,
-                timestamp=ts,
-                prompt=redact_sensitive(prompt),
-                source_path=path_hint,
-            ))
+            events.append(
+                TakeoutEvent(
+                    source_client=src,
+                    account=account,
+                    timestamp=ts,
+                    prompt=redact_sensitive(prompt),
+                    source_path=path_hint,
+                )
+            )
             continue
 
         resp_text = _MULTI_NL_RE.sub("\n\n", card["response"]).strip()
@@ -700,15 +860,17 @@ def parse_html_content(raw_html: str, *, path_hint: str, account: str) -> list[T
                 conv_url = u
                 break
 
-        events.append(TakeoutEvent(
-            source_client=src,
-            account=account,
-            timestamp=ts,
-            prompt=redact_sensitive(prompt),
-            response=redact_sensitive(resp_text),
-            conversation_url=conv_url,
-            source_path=path_hint,
-        ))
+        events.append(
+            TakeoutEvent(
+                source_client=src,
+                account=account,
+                timestamp=ts,
+                prompt=redact_sensitive(prompt),
+                response=redact_sensitive(resp_text),
+                conversation_url=conv_url,
+                source_path=path_hint,
+            )
+        )
     return events
 
 
@@ -734,7 +896,7 @@ def discover_and_parse_takeout(target: Path) -> tuple[list[TakeoutEvent], list[s
                     if info.is_dir():
                         continue
                     base = Path(info.filename).name.lower()
-                    if base in TARGET_FILENAMES:
+                    if base in TARGET_FILENAMES and info.file_size <= 256 * 1024**2:
                         raw = zf.read(info).decode("utf-8", errors="replace")
                         _handle_text(base, raw, f"{zpath}!/{info.filename}")
         except (OSError, zipfile.BadZipFile):
@@ -747,7 +909,7 @@ def discover_and_parse_takeout(target: Path) -> tuple[list[TakeoutEvent], list[s
             _handle_text(target.name, target.read_text(encoding="utf-8", errors="replace"), str(target))
     elif target.is_dir():
         for f in sorted(target.rglob("*")):
-            if not f.is_file():
+            if f.is_symlink() or not f.is_file():
                 continue
             low_name = f.name.lower()
             if f.suffix.lower() == ".zip":
@@ -771,7 +933,12 @@ def segment_events_by_time_gap(
     grouped: dict[tuple[str, str], list[TakeoutEvent]] = defaultdict(list)
     seen: set[tuple[str, str, str, str]] = set()
     for ev in events:
-        sig = (ev.account, ev.source_client, ev.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"), fold_tr(ev.prompt)[:80])
+        sig = (
+            ev.account,
+            ev.source_client,
+            ev.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            fold_tr(ev.prompt)[:80],
+        )
         if sig in seen:
             continue
         seen.add(sig)
@@ -842,9 +1009,20 @@ def _is_substantive_search_query(q: str) -> bool:
     if len(tokens) == 1 and len(tokens[0]) < 6:
         return False
     # Filter obvious gambling/betting spam
-    if any(b in folded for b in ("bahis", "casino", "deneme bonusu", "slot", "bet ", "betting", "mac izle", "selcuksports", "justin tv")):
-        return False
-    return True
+    return not any(
+        b in folded
+        for b in (
+            "bahis",
+            "casino",
+            "deneme bonusu",
+            "slot",
+            "bet ",
+            "betting",
+            "mac izle",
+            "selcuksports",
+            "justin tv",
+        )
+    )
 
 
 def filter_high_signal_search_segments(
@@ -886,13 +1064,15 @@ def filter_high_signal_search_segments(
         # Keep if multi-step research session (>= min_queries_in_session)
         # OR contains at least 2 queries hitting recurring multi-day research tokens
         rec_hits = sum(
-            1 for ev in kept
+            1
+            for ev in kept
             if any(t in recurring_tokens for t in re.findall(r"[a-z0-9]{4,}", fold_tr(ev.prompt)))
         )
         if len(kept) >= min_queries_in_session or rec_hits >= 2:
             date_tag = kept[0].timestamp.strftime("%Y-%m-%d")
             top_toks = Counter(
-                t for ev in kept
+                t
+                for ev in kept
                 for t in re.findall(r"[a-z0-9]{4,}", fold_tr(ev.prompt))
                 if t not in _SEARCH_STOPWORDS and not t.isdigit()
             ).most_common(4)
@@ -1043,7 +1223,10 @@ def write_compressed_digests(
     clusters_path = digest_dir / "search_clusters.md"
     c_lines = ["# High-Signal Recurring Google Search Research Clusters\n"]
     for c in search_clusters:
-        c_lines.append(f"- **{c['topic']}** ({c['days']} gün, {c['first_day']}..{c['last_day']}): " + " ; ".join(c["examples"][:5]))
+        c_lines.append(
+            f"- **{c['topic']}** ({c['days']} gün, {c['first_day']}..{c['last_day']}): "
+            + " ; ".join(c["examples"][:5])
+        )
     clusters_path.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
 
     reduction_pct = round((1.0 - (compressed_chars / raw_chars)) * 100.0, 1) if raw_chars else 0.0
@@ -1081,22 +1264,24 @@ def import_takeout_path(
     indexed_by_source: dict[str, int] = defaultdict(int)
     updated_by_source: dict[str, int] = defaultdict(int)
 
-    for seg in to_index:
-        body = format_segment_for_index(seg)
-        changed = store.upsert_history_item(
-            item_id=seg.segment_id,
-            source_client=seg.source_client,
-            source_root=str(target),
-            conversation_id=seg.conversation_id,
-            title=seg.title,
-            workspace=seg.account,
-            body=body,
-            full_path=seg.source_path,
-            updated_at=seg.end_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        )
-        indexed_by_source[seg.source_client] += 1
-        if changed:
-            updated_by_source[seg.source_client] += 1
+    for start in range(0, len(to_index), 64):
+        with store.batch():
+            for seg in to_index[start : start + 64]:
+                body = format_segment_for_index(seg)
+                changed = store.upsert_history_item(
+                    item_id=seg.segment_id,
+                    source_client=seg.source_client,
+                    source_root=str(target),
+                    conversation_id=seg.conversation_id,
+                    title=seg.title,
+                    workspace=seg.account,
+                    body=body,
+                    full_path=seg.source_path,
+                    updated_at=seg.end_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+                indexed_by_source[seg.source_client] += 1
+                if changed:
+                    updated_by_source[seg.source_client] += 1
 
     events_by_source = Counter(e.source_client for e in events)
     report: dict[str, Any] = {

@@ -1,3 +1,3 @@
-"""Mnemik — Zero-idle, zero-bloat local memory, two-way Obsidian Vault, and multi-agent context engine."""
+"""Mnemik — Yerel hafıza, çift yönlü Obsidian kasası ve ajanlar arasında bağlam paylaşımı."""
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"

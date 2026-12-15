@@ -103,11 +103,20 @@ class MnemikTests(unittest.TestCase):
         padding = "intro line filler text " * 90
         tr = ag / "brain" / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
         tr.write_text(
-            json.dumps({"type": "USER_INPUT", "content": f"<USER_REQUEST>\n{padding}\n</USER_REQUEST>"}) + "\n"
-            + json.dumps({"type": "PLANNER_RESPONSE", "content": "Kritik cozum: DaVinci ses senkronizasyonunda 48kHz PCM kullan."}) + "\n",
+            json.dumps({"type": "USER_INPUT", "content": f"<USER_REQUEST>\n{padding}\n</USER_REQUEST>"})
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Kritik cozum: DaVinci ses senkronizasyonunda 48kHz PCM kullan.",
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
-        (ag / "brain" / "conv-1" / "plan.md").write_text("# Render Plan\nFFmpeg + DaVinci Python API", encoding="utf-8")
+        (ag / "brain" / "conv-1" / "plan.md").write_text(
+            "# Render Plan\nFFmpeg + DaVinci Python API", encoding="utf-8"
+        )
 
         ag_counts = index_antigravity_root(self.store, ag)
         self.assertEqual(ag_counts["summaries"], 1)
@@ -127,14 +136,17 @@ class MnemikTests(unittest.TestCase):
         (proj / "STATE.md").write_text("# STATE\nPCB gerber üretimi tamamlandı.", encoding="utf-8")
         self.assertEqual(index_project_roots(self.store, [str(proj)])["docs"], 1)
 
-        deep_hits = self.store.search_history("48kHz PCM")
+        deep_hits = self.store.search_history("48kHz PCM", deep=True)
         self.assertTrue(len(deep_hits) >= 1)
         self.assertIn("48khz", deep_hits[0]["snippet"].lower())
         self.assertTrue(len(self.store.search_history("Binance Scalp")) >= 1)
         self.assertTrue(len(self.store.search_history("PCB gerber")) >= 1)
 
     def test_mcp_protocol_roundtrip(self) -> None:
-        srv = MnemikMCPServer()
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"MNEMIK_HOME": str(self.root)}):
+            srv = MnemikMCPServer()
         srv.cfg = BrainConfig(home=self.root)
         srv.store = self.store
 
@@ -143,22 +155,29 @@ class MnemikTests(unittest.TestCase):
 
         list_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-        self.assertEqual(tool_names, ["memory_search", "memory_save", "history_search", "bg_chat", "brain_sync"])
+        self.assertEqual(tool_names, ["memory_search", "memory_save", "history_search", "brain_sync"])
 
-        save_resp = srv.handle_request({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {"name": "memory_save", "arguments": {"title": "Test rule", "body": "Use PowerShell 5.1 syntax", "kind": "rule"}},
-        })
+        save_resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_save",
+                    "arguments": {"title": "Test rule", "body": "Use PowerShell 5.1 syntax", "kind": "rule"},
+                },
+            }
+        )
         self.assertFalse(save_resp["result"]["isError"])
 
-        search_resp = srv.handle_request({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "memory_search", "arguments": {"query": "PowerShell"}},
-        })
+        search_resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": {"query": "PowerShell"}},
+            }
+        )
         payload = json.loads(search_resp["result"]["content"][0]["text"])
         self.assertEqual(payload["count"], 1)
 
@@ -219,7 +238,9 @@ class MnemikTests(unittest.TestCase):
         self.assertTrue((self.vault_dir / "04-Projects" / "Project - agency-engine.md").is_file())
 
         inbox_note = self.vault_dir / INBOX_FOLDER / "Klima Nisi.md"
-        inbox_note.write_text("# Klima Servisi Fikri\nTeklif formu + Google Harita paketi 12000 TL.\n", encoding="utf-8")
+        inbox_note.write_text(
+            "# Klima Servisi Fikri\nTeklif formu + Google Harita paketi 12000 TL.\n", encoding="utf-8"
+        )
 
         rep = sync_vault_to_store(self.store, self.vault_dir)
         self.assertEqual(rep["imported"], 1)
@@ -256,7 +277,12 @@ class MnemikTests(unittest.TestCase):
 
         self.assertEqual(
             handle_pre_invocation(
-                {"invocationNum": 2, "lastUserInput": "WhatsApp limiti", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+                {
+                    "invocationNum": 2,
+                    "lastUserInput": "WhatsApp limiti",
+                    "conversationId": "c1",
+                    "artifactDirectoryPath": str(art_dir),
+                },
                 cfg=cfg,
                 store=self.store,
             ),
@@ -264,7 +290,12 @@ class MnemikTests(unittest.TestCase):
         )
         self.assertEqual(
             handle_pre_invocation(
-                {"invocationNum": 0, "lastUserInput": "tamam", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+                {
+                    "invocationNum": 0,
+                    "lastUserInput": "tamam",
+                    "conversationId": "c1",
+                    "artifactDirectoryPath": str(art_dir),
+                },
                 cfg=cfg,
                 store=self.store,
             ),
@@ -272,7 +303,12 @@ class MnemikTests(unittest.TestCase):
         )
 
         res_hit = handle_pre_invocation(
-            {"invocationNum": 0, "lastUserInput": "WhatsApp limiti neydi?", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+            {
+                "invocationNum": 0,
+                "lastUserInput": "WhatsApp limiti neydi?",
+                "conversationId": "c1",
+                "artifactDirectoryPath": str(art_dir),
+            },
             cfg=cfg,
             store=self.store,
         )
@@ -282,7 +318,12 @@ class MnemikTests(unittest.TestCase):
         # Same topic in same conversation -> deduplicated
         self.assertEqual(
             handle_pre_invocation(
-                {"invocationNum": 0, "lastUserInput": "WhatsApp limiti neydi?", "conversationId": "c1", "artifactDirectoryPath": str(art_dir)},
+                {
+                    "invocationNum": 0,
+                    "lastUserInput": "WhatsApp limiti neydi?",
+                    "conversationId": "c1",
+                    "artifactDirectoryPath": str(art_dir),
+                },
                 cfg=cfg,
                 store=self.store,
             ),
@@ -292,7 +333,10 @@ class MnemikTests(unittest.TestCase):
         # Stop hook indexes active transcript AND captures explicit #kural / #remember with 0 LLM tokens
         tr = self.root / "transcript.jsonl"
         tr.write_text(
-            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>Obsidian entegrasyonu</USER_REQUEST>"}) + "\n",
+            json.dumps(
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>Obsidian entegrasyonu</USER_REQUEST>"}
+            )
+            + "\n",
             encoding="utf-8",
         )
         stop_res = handle_stop(
@@ -324,55 +368,87 @@ class MnemikTests(unittest.TestCase):
 
         # Two Gemini turns 10 minutes apart, then a third turn 8 hours later -> must split into 2 segments
         (g_dir / "Etkinliğim.json").write_text(
-            json.dumps([
-                {
-                    "header": "Gemini Uygulamaları",
-                    "title": "PLC ladder diyagrami nasil kurulur sorgusuna yanıt istendi",
-                    "time": "2026-11-10T08:00:00Z",
-                    "safeHtmlItem": [{"html": "<p>Harika bir soru! TIA Portal OB1 icinde NO kontak kullanin.</p>"}],
-                },
-                {
-                    "header": "Gemini Uygulamaları",
-                    "title": "Zamanlayici TON blogu ekle sorgusuna yanıt istendi",
-                    "time": "2026-11-10T08:10:00Z",
-                    "safeHtmlItem": [{"html": "<p>TON blogunu PT=T#5S ile ayarlayin. API key: sk-secret1234567890abcd</p>"}],
-                },
-                {
-                    "header": "Gemini Uygulamaları",
-                    "title": "Blender Eevee golge ayarlari sorgusuna yanıt istendi",
-                    "time": "2026-11-10T16:30:00Z",
-                    "safeHtmlItem": [{"html": "<p>Shadow pool boyutunu 512MB yapin.</p>"}],
-                },
-            ]),
+            json.dumps(
+                [
+                    {
+                        "header": "Gemini Uygulamaları",
+                        "title": "PLC ladder diyagrami nasil kurulur sorgusuna yanıt istendi",
+                        "time": "2026-11-10T08:00:00Z",
+                        "safeHtmlItem": [
+                            {"html": "<p>Harika bir soru! TIA Portal OB1 icinde NO kontak kullanin.</p>"}
+                        ],
+                    },
+                    {
+                        "header": "Gemini Uygulamaları",
+                        "title": "Zamanlayici TON blogu ekle sorgusuna yanıt istendi",
+                        "time": "2026-11-10T08:10:00Z",
+                        "safeHtmlItem": [
+                            {
+                                "html": "<p>TON blogunu PT=T#5S ile ayarlayin. API key: sk-secret1234567890abcd</p>"
+                            }
+                        ],
+                    },
+                    {
+                        "header": "Gemini Uygulamaları",
+                        "title": "Blender Eevee golge ayarlari sorgusuna yanıt istendi",
+                        "time": "2026-11-10T16:30:00Z",
+                        "safeHtmlItem": [{"html": "<p>Shadow pool boyutunu 512MB yapin.</p>"}],
+                    },
+                ]
+            ),
             encoding="utf-8",
         )
         (a_dir / "Etkinliğim.json").write_text(
-            json.dumps([
-                {
-                    "header": "AI Modu",
-                    "title": "50 mbps upload hizi",
-                    "time": "2026-11-12T06:00:00Z",
-                    "safeHtmlItem": [{"html": "<p><strong>İsteminiz:</strong><br>50 mbps VDSL upload limiti</p><p><strong>Arama'nın yanıtı:</strong><br>Genellikle 8-15 Mbps arasindadir.</p>"}],
-                }
-            ]),
+            json.dumps(
+                [
+                    {
+                        "header": "AI Modu",
+                        "title": "50 mbps upload hizi",
+                        "time": "2026-11-12T06:00:00Z",
+                        "safeHtmlItem": [
+                            {
+                                "html": "<p><strong>İsteminiz:</strong><br>50 mbps VDSL upload limiti</p><p><strong>Arama'nın yanıtı:</strong><br>Genellikle 8-15 Mbps arasindadir.</p>"
+                            }
+                        ],
+                    }
+                ]
+            ),
             encoding="utf-8",
         )
         (s_dir / "Etkinliğim.json").write_text(
-            json.dumps([
-                {"header": "Arama", "title": "Google Arama sayfasını ziyaret ettiniz", "time": "2026-11-11T10:00:00Z"},
-                {"header": "Arama", "title": "youtube araması yaptınız", "time": "2026-11-11T10:01:00Z"},
-                {"header": "Arama", "title": "davinci resolve python api araması yaptınız", "time": "2026-11-11T10:02:00Z"},
-                {"header": "Arama", "title": "davinci resolve fusion script araması yaptınız", "time": "2026-11-11T10:05:00Z"},
-                {"header": "Arama", "title": "davinci resolve render preset json araması yaptınız", "time": "2026-11-11T10:09:00Z"},
-            ]),
+            json.dumps(
+                [
+                    {
+                        "header": "Arama",
+                        "title": "Google Arama sayfasını ziyaret ettiniz",
+                        "time": "2026-11-11T10:00:00Z",
+                    },
+                    {"header": "Arama", "title": "youtube araması yaptınız", "time": "2026-11-11T10:01:00Z"},
+                    {
+                        "header": "Arama",
+                        "title": "davinci resolve python api araması yaptınız",
+                        "time": "2026-11-11T10:02:00Z",
+                    },
+                    {
+                        "header": "Arama",
+                        "title": "davinci resolve fusion script araması yaptınız",
+                        "time": "2026-11-11T10:05:00Z",
+                    },
+                    {
+                        "header": "Arama",
+                        "title": "davinci resolve render preset json araması yaptınız",
+                        "time": "2026-11-11T10:09:00Z",
+                    },
+                ]
+            ),
             encoding="utf-8",
         )
         (h_dir / "Etkinliğim.html").write_text(
             '<html><body><div class="outer-cell mdl-cell"><div class="mdl-grid">'
             '<div class="header-cell"><p>Gemini Uygulamaları</p></div>'
             '<div class="content-cell mdl-typography--body-1">Remotion root dosyasi hatasi sorgusuna yanıt istendi<br>'
-            '6 Ara 2026 12:42:26 GMT+03:00<br><p>Isimsiz suslu parantez dosyasini silin.</p></div>'
-            '</div></div></body></html>',
+            "6 Ara 2026 12:42:26 GMT+03:00<br><p>Isimsiz suslu parantez dosyasini silin.</p></div>"
+            "</div></div></body></html>",
             encoding="utf-8",
         )
 
@@ -390,7 +466,9 @@ class MnemikTests(unittest.TestCase):
         self.assertEqual(r2["segments_updated"], 0)
         self.assertTrue(len(self.store.search_history("TIA Portal TON", source_client="gemini_web")) >= 1)
         self.assertTrue(len(self.store.search_history("Remotion root", source_client="gemini_web")) >= 1)
-        self.assertTrue(len(self.store.search_history("davinci resolve fusion", source_client="google_search")) >= 1)
+        self.assertTrue(
+            len(self.store.search_history("davinci resolve fusion", source_client="google_search")) >= 1
+        )
 
 
 if __name__ == "__main__":

@@ -1,132 +1,105 @@
-# Mnemik (Türkçe Sürüm)
+# Mnemik 3 · Ajanlar arasında yerel hafıza
 
-[![CI](https://github.com/tufan4/mnemik-tr/actions/workflows/ci.yml/badge.svg)](https://github.com/tufan4/mnemik-tr/actions/workflows/ci.yml)
+[English](https://github.com/tufan4/mnemik) · [Çalışma mantığı](ARCHITECTURE.md) · [Yedek, kaldırma ve sorun giderme](STATE.md) · [MIT](LICENSE)
 
-**Yapay zeka kodlama ajanları için sıfır boşta tüketimli, kota dostu yerel kalıcı hafıza, çift yönlü Obsidian Kasası ve çoklu ajan bağlam motoru.**
+Antigravity’de bir projenin kararını kaydedip ertesi gün Codex’te o kararı bulabilirsiniz. Mnemik seçtiğiniz istemcileri aynı yerel SQLite dizinine ve Markdown kasasına bağlar. Her oturumda geçmişinizi yeniden yapıştırmanız gerekmez.
 
-**Google Antigravity**, **OpenAI Codex** ve **Claude Code** ile klasörden bağımsız (global) çalışır. Arka planda sürekli çalışan ağır servis yok, boşta CPU/RAM tüketimi yok, indeksleme sırasında **0 LLM token** harcar. Saf Python 3.11+ standart kütüphanesi ve SQLite FTS5 ile geliştirilmiştir (sıfır `pip` bağımlılığı).
+**Mnemik geliştiricisine veri göndermez.** Telemetri, reklam, hesap girişi ve uzak model çağrısı yoktur. Yerel dosyaları okur ve arama sonuçlarını isteyen ajana verir. Bulut tabanlı bir ajan bu metni kendi sağlayıcısına iletebilir. [Hangi veri nereye gider?](#gizlilik)
 
-> 🌍 **English edition / İngilizce sürüm:** [tufan4/mnemik](https://github.com/tufan4/mnemik)
+## 1. Ajanla kurun
 
-## Neden Mnemik?
+Dosya ve terminal erişimi olan bir ajana aşağıdaki tek mesajı gönderin.
 
-1. **Sıfır Boşta Tüketim (Olay Güdümlü Mimari):**
-   - Arka planda sürekli dönen döngü, zamanlayıcı (cron) veya gizli yapay zeka çağrısı **yoktur**.
-   - Sadece siz bir yapay zekaya mesaj yazdığınızda (`PreInvocation`, tur başına yalnızca 1 kez) ve yanıt tamamlandığında (`Stop`) ~140 ms çalışıp kapanır.
-   - Yapay zekaya yazmadığınız sürece **%0 CPU, 0 MB RAM ve 0 kota/limit** tüketir.
-2. **Siz Demeden Otomatik & Akıllı Hatırlama (Limit Yemeden):**
-   - Yerel SQLite FTS5 + BM25 araması ve sorgu odaklı `snippet()` kesitleriyle yalnızca o anki mesajınızla gerçekten ilgili kural, karar ve geçmiş bilgisini çeker.
-   - En fazla `1.200` karakter (~250–300 token) sınırıyla çalışır; `"tamam"`, `"evet"`, `"devam"` gibi kısa mesajları atlar, aynı sohbette aynı hafızayı asla ikinci kez enjekte etmez.
-   - Alakalı kayıt yoksa **0 token** enjekte eder.
-3. **Çift Yönlü Obsidian Kasası (`~/.mnemik/vault`):**
-   - Tüm kalıcı kurallar, mimari kararlar, hata çözümleri ve projeler otomatik olarak Obsidian uyumlu Markdown notlarına (`[[wikilink]]`, YAML üstbilgi, `00-Dashboard.md` Kontrol Paneli, renk kodlu Graph View) yansıtılır.
-   - **Obsidian içinde not ekleyin, düzenleyin veya silin:** Mnemik bir sonraki sorunuzda değişikliği SHA-1 hash kontrolüyle (<5 ms, 0 token) algılayıp SQLite hafızasına aktarır; sildiğiniz notları otomatik arşivler.
-4. **Sıfır Token ile Anlık `#hatirla` / `#kural` Yakalama:**
-   - Sohbette mesajınızın içine `#hatirla: ...`, `#kural: ...`, `#remember: ...` veya `#rule: ...` yazmanız yeterli — yanıt bitiminde LLM çağrısı yapmadan otomatik olarak SQLite + Obsidian Kasasına kaydedilir.
-5. **Çoklu Ajan Geçmişi ve Bayat Veri Koruması:**
-   - Aktif/arşivlenmiş Antigravity sohbetlerini, artifact'ları, GPT Codex oturumlarını ve proje dokümanlarını (`STATE.md`, `ARCHITECTURE.md`, `README.md`) **0 LLM token** ile tarar.
-   - `supersedes` ve `forget` komutlarıyla eski kararları hem SQLite'dan hem Obsidian'dan temizce emekliye ayırır.
-6. **Tamamen Yerel ve Özel:**
-   - Kod bu repoda, kişisel verileriniz (`memory.sqlite3`, `vault/`, `notes/`, `config.json`) ise tamamen ayrı olarak `~/.mnemik/` (`MNEMIK_HOME`) klasöründe tutulur.
+> https://github.com/tufan4/mnemik-tr adresindeki Mnemik’i bana kur. README’deki ajan kurulum adımlarını izle. Bulduğun tüm destekli ajanları bağla, her birini doğrula. Mevcut ayarlarımı koru. Ek arşiv aktarma. Sonunda çalışanları, doğrulanamayanları ve yeniden açılması gerekenleri bildir.
 
-## Hızlı Kurulum
+Yalnızca bir ajana istiyorsanız “tüm destekli ajanları” yerine “yalnızca Codex’i” yazın. İki ajana kurmak için “yalnızca Codex ve Antigravity’yi” yeterlidir. Kurulumu hangi ajandan başlattığınız önemli değildir. Diğerine aynı kurulumu yaptırmayın.
 
-**Gereksinim:** Python 3.11+ (ek paket gerekmez). İsteğe bağlı: Görsel bilgi grafiği (Graph View) ve Kontrol Paneli için [Obsidian](https://obsidian.md/).
+### Ajan kurulum adımları
 
-```bash
+1. Python 3.11 veya daha yeni bir sürüm, SQLite FTS5 ve Git’i denetle. Hedefleri kullanıcı belirttiyse yalnız onları seç. Belirtmediyse aşağıdaki destekli profil yollarını denetle. Klasörler eski bir kurulumdan kalmış olabilir.
+2. Repoyu kullanıcıya ait kalıcı bir konuma indir. Zaten varsa aynı kaynağı doğrula, yerel değişiklikleri koru. İki dildeki repodan yalnız birini kullan. Kişisel verileri repo dışında tut.
+3. Aşağıdaki komutları repo kökünde çalıştır. Kapsam sınırlıysa `install` ve `verify` komutlarına aynı `--clients` listesini ekle. Standart konumlar ve varsayılanlar için tekrar soru sorma. İstemcinin gerekli güven ve erişim onaylarını atlama.
+4. Her istemcide `stdio: true` sonucunu, sürümü ve varsa kural ve hook alanlarını kontrol et. İstemci içinden MCP araması yapılabiliyorsa bilinen bir notla doğrula. Bu erişim yoksa doğrulamanın kapsamını açıkça bildir.
+5. `doctor` özetiyle bitir. Kullanıcı istemedikçe ek dışa aktarımları tarama, sohbet başlatma veya verileri başka bir yere yükleme.
+
+## 2. Elle kurulum ve doğrulama
+
+```sh
 git clone https://github.com/tufan4/mnemik-tr.git
 cd mnemik-tr
-
-# İsteğe bağlı: `mnemik` komutunu doğrudan terminale ekle (0 harici paket)
-pip install -e . --no-deps
-
-# 1. Yerel sohbet geçmişini ve Obsidian Kasasını indeksle (salt-okunur, 0 LLM token)
-python -m mnemik sync
-
-# 2. Global MCP + sıfır boşta tüketimli Antigravity hook'ları + Obsidian Kasası + istemci kuralları kur
-python -m mnemik install --clients antigravity codex --rules
-# Claude Code eklemek için: --clients antigravity codex claude --rules
-
-# 3. Kurulum, kasa, hook, kural ve indeks sağlığını doğrula
+python -c "import sys,sqlite3; assert sys.version_info >= (3,11); sqlite3.connect(':memory:').execute('CREATE VIRTUAL TABLE t USING fts5(x)')"
+python -m mnemik install
+python -m mnemik verify
 python -m mnemik doctor
 ```
 
-Yapay zeka istemcinizi bir kez yeniden başlattığınızda `mnemik` MCP araçları ve otomatik hafıza kancaları devreye girer.
+Windows’ta gerekirse `python` yerine `py -3.11`, macOS/Linux’ta `python3` kullanın. Standart kütüphane yeterlidir. Komutları repo içinden çalıştırın. Her klasörden `mnemik` komutuna erişmek için isteğe bağlı olarak `python -m pip install -e .` çalıştırabilirsiniz. Kaynak klasörü ve seçtiğiniz Python ortamı yerinde kalmalıdır.
 
-## Sıfır Boşta Tüketimli Akış Nasıl Çalışır?
+**Sınırlı kurulum** için yukarıdaki genel `install` ve `verify` satırlarının yerine aşağıdakileri kullanın.
 
-```text
-Siz yapay zekaya mesaj gönderirsiniz
-   └──▶ PreInvocation hook (sadece invocationNum == 0, ~140ms, 0 LLM token)
-          ├── Obsidian Kasasını SHA-1 ile kontrol eder (<5ms; yeni/düzenlenenleri alır, silinenleri arşivler)
-          ├── SQLite FTS5 ile ilgili kural/karar ve sorgu odaklı geçmiş kesitlerini bulur
-          ├── Aynı sohbette tekrar enjeksiyonu engeller + 1.200 karakter sınırı uygular
-          └── Yalnızca gerekliyse kısa özet enjekte eder (yoksa 0 token)
-
-Yapay zeka yanıtını bitirir
-   └──▶ Stop hook (sadece fullyIdle == true, ~130ms, 0 LLM token)
-          ├── Mesajdaki #hatirla / #kural / #remember etiketlerini 0 token ile kaydeder
-          ├── YALNIZCA biten sohbeti ve artifact'larını artımlı indeksler
-          ├── Aktif çalışma klasöründeki STATE.md / ARCHITECTURE.md dosyalarını günceller
-          └── {"decision": "allow"} dönerek kapanır — arka planda hiçbir işlem kalmaz
+```sh
+python -m mnemik install --clients codex antigravity
+python -m mnemik verify --clients codex antigravity
 ```
 
-## CLI Komutları
+| İstemci adı | Kullanıcı profili | Bağlandığında |
+|---|---|---|
+| `codex` | `~/.codex/config.toml` | MCP, AGENTS.md, yerel oturum dizini |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | MCP, GEMINI.md, yerel geçmiş, PreInvocation ve Stop |
+| `claude` | `~/.claude.json` | Claude Code MCP ve CLAUDE.md |
+| `cursor` | `~/.cursor/mcp.json` | MCP |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | Bu klasik yolu kullanan sürümler için MCP |
 
-```bash
-# Tüm kaynakları ve Obsidian Kasasını 0 token ile artımlı senkronize et
-python -m mnemik sync
+İstemci belgeleri için [Codex](https://developers.openai.com/codex/mcp/), [Claude Code](https://code.claude.com/docs/en/mcp) ve [Cursor](https://cursor.com/docs/context/mcp) kılavuzlarına bakın. Farklı bir profil yolu kullanan sürümler elle yapılandırma gerektirebilir.
 
-# Kayıtlı kural, karar ve hata çözümlerinde Türkçe/İngilizce arama yap
-python -m mnemik search "deploy" --kind decision
+- `--no-rules` genel ajan talimatı eklemeyi, `--no-hooks` Antigravity olaylarını, `--no-obsidian` Obsidian uygulamasına kasa kaydını atlar. Yerel Markdown klasörü yine kullanılır. Bu seçenekler eski kayıtları kaldırmaz.
+- Kurulum ayarları denetler, yedekler, Mnemik bölümünü ekler, kaynakları dizinler ve sunucuyu sınar. Aynı komutla ek bir istemci bağlayabilirsiniz. Bağlanmış diğer istemciler korunur.
+- `verify` tanımlı Python sürecinde MCP açılışını, araç listesini ve ping yanıtını sınar. Açık uygulamanın yapılandırmayı yeniden yüklediğini kanıtlamaz. Eski araçlar görünüyorsa MCP bağlantısını yenileyin veya uygulamayı bir kez yeniden açın. Gerekirse istemci içinde Mnemik’i etkinleştirin.
 
-# Kayıtları listele veya arşivle
-python -m mnemik list --kind rule
-python -m mnemik forget rule-a1b2c3d4e5
+## 3. İlk kullanım
 
-# Geçmiş Antigravity/Codex sohbetlerinde sorgu odaklı kesitlerle ara
-python -m mnemik history "otomasyon"
+1. `python -m mnemik vault path` ile kasa konumunu bulun. Obsidian isteğe bağlıdır. Kasa listede yoksa klasörü elle açabilirsiniz.
+2. Bir ajana “Atlas projesi için dışa aktarım biçimi CSV kararını kalıcı kaydet” deyin. Alternatif olarak aşağıdaki `save` komutunu kullanın.
+3. Diğer ajana “Atlas’ta hangi dışa aktarım biçimini seçmiştik?” diye sorun. Bu deneme için gerçek müşteri verisi kullanmayın.
+4. `06-Inbox` klasöründe bir Markdown notu oluşturun. Dosyayı kaydedin. Bağlı bir Mnemik sunucusu varken izleyici yaklaşık saniyede bir değişiklik arar. Ajanın bir sonraki araması güncel sonuçları alabilir.
 
-# Kalıcı karar/not kaydet (anında Obsidian Kasasına ve Kontrol Paneline yansır)
-python -m mnemik save --kind decision --title "Hosting kararı" --body "Statik projelerde Cloudflare Pages kullan." --project ajans
-
-# Çift yönlü Obsidian Kasasını yönet
-python -m mnemik vault path
-python -m mnemik vault sync
-python -m mnemik vault export
-python -m mnemik vault register
-
-# Harici bir proje klasörünü doküman indeksine ekle
-python -m mnemik add-project "/proje/yolu"
-
-# Sistem sağlığını (MCP, hook, Obsidian, kurallar, DB istatistikleri) kontrol et
-python -m mnemik doctor
-
-# Global MCP, hook ve kural kayıtlarını temizce kaldır
-python -m mnemik uninstall --clients antigravity codex claude
+```sh
+python -m mnemik save --kind decision --project Atlas --title "Dışa aktarım" --body "CSV kullanılacak"
+python -m mnemik search CSV --project Atlas
+python -m mnemik history --source antigravity --limit 2
+python -m mnemik usage
 ```
 
-## MCP Araçları
+“Antigravity’de kaldığımız yerden devam et” gibi bir istekte ajan kısa notları ve gerekirse son sohbet kesitlerini arayabilir. Çok sayıda proje varsa adını da yazın. Mnemik, açık oturumların önceki mesajlarını değiştirmez. Bir ajanın her seferinde doğru aracı çağırması veya henüz diske yazılmamış bir konuşmayı görmesi garanti edilemez.
 
-| Araç | Görevi |
-| :--- | :--- |
-| `memory_search` | Aktif hafıza kayıtları ve Obsidian notları üzerinde Türkçe/İngilizce normalize BM25 araması |
-| `memory_save` | Kural, karar, çözüm veya notu SQLite + Obsidian Kasasına anında kaydet (`supersedes` destekli) |
-| `history_search` | Aktif/arşivlenmiş geçmiş sohbetler, artifact'lar ve proje dokümanlarında sorgu odaklı FTS5 araması |
-| `bg_chat` | Ağır işler için arka planda Antigravity sohbeti başlat (`create`), listele (`list`), kontrol et (`status`) |
-| `brain_sync` | Hızlı 0-token artımlı indeksleme (Obsidian dahil) çalıştır ve sağlık istatistiklerini döndür |
+## 4. Geçmişi isteğe bağlı genişletin
 
-## Sık Sorulanlar
+Mevcut kurulum için ilave veri gerekmez. Kendi dışa aktarımlarınızı eklemek istediğinizde ajana dosyanın **yerel yolunu** verin. Örneğin “Bu klasörü Mnemik’e yerel olarak aktar, ham veriyi sohbete getirme. Yalnızca sayıları bildir.” Aşağıdaki örneklerde yolları kendi klasörlerinizle değiştirin.
 
-- **Yapay zeka limitimi (kotamı) yer mi?** Hayır. İndeksleme, arama, `#hatirla` yakalama ve Obsidian senkronizasyonu tamamen yerel SQLite FTS5 ile yapılır (**0 LLM API çağrısı**). Otomatik hatırlama ise tur başına en fazla 1.200 karakterle sınırlıdır ve alakasız sorularda hiç devreye girmez.
-- **Bilgisayarımı yavaşlatır mı?** Hayır. Arka planda çalışan servis (daemon) yoktur. Obsidian kapalıyken 0 MB RAM harcar; sadece notlarınıza/grafiğinize görsel olarak bakmak istediğinizde açabilirsiniz.
-
-## Testler
-
-```bash
-python -m unittest discover -s tests -v
+```sh
+python -m mnemik import-takeout "/data/Takeout" --watch
+python -m mnemik import-text "/data/transkriptler"
+python -m mnemik add-project "/data/Atlas"
+python -m mnemik history "eski fikir" --deep
+python -m mnemik history "düzenleme" --source google_search
 ```
 
-## Lisans
+| Kaynak | Destek ve sınır |
+|---|---|
+| Google Takeout | Gemini Uygulamaları, AI Modu, Arama. Türkçe ve İngilizce etkinlik JSON/HTML dosyaları, klasörler ve ZIP. Hesaba bağlanmaz. `--watch` verilen konumu değişiklikler için hatırlar. |
+| Sohbet ve medya arşivi | `import-text` UTF-8 TXT, MD, SRT ve VTT dosyalarını bir kez dizinler. Değişince yeniden çalıştırın. Ses, görüntü ve video işlenmez. Metin dökümü gerekir. |
+| Proje | `add-project` klasör kökündeki README, STATE, ARCHITECTURE, AGENTS ve GEMINI Markdown belgelerini kaydeder. |
+| Obsidian | Ayrılmış kasada `06-Inbox` içindeki notlar aranabilir hâle gelir. `00-Dashboard.md` sistem tarafından üretilir, kişisel notlarınızı oraya yazmayın. |
 
-MIT — ayrıntılar için [LICENSE](LICENSE).
+Takeout konuşmaları altı saatlik boşluklarda ayrılır. Google aramalarında tekrarlayan veya araştırma niteliğindeki gruplar seçilir. Dizin dışında kalan aramalar da kaynakta durur. Normal geçmiş araması bu dışa aktarımları taramaz. `--deep` veya ilgili `--source` ile arayın. Büyük arşivlerin tamamını sohbet penceresine yapıştırmak bağlam tüketir.
+
+**Dizin tam yedek değildir.** Metinler kısalabilir ve filtrelenebilir. Özgün medya, indirdiğiniz arşivler ve tüm konuşmalar için ayrı bir yedek tutun. Aynı dosyayı tekrar aktarmak sabit kimlikleri günceller. Kaynaktan kaldırılan içerik dizinden kendiliğinden temizlenmez.
+
+## Gizlilik
+
+- Mnemik kendiliğinden Google’a, sosyal ağlara, geliştiriciye veya bir analiz servisine veri göndermez. Kurulum için Git kullandığınızda depo sağlayıcısıyla bağlantı kurulur.
+- Seçilen Codex ve Antigravity geçmişleri, Antigravity’nin bulunan eski profil dizinleri, kasa, etkin çalışma alanının desteklenen belgeleri ve isteğinizle eklenen kaynaklar yerelde okunabilir. Aynı Mnemik’e bağlanan ajanlar ortak kayıtları sorgulayabilir. Katmanlar erişim izni sağlamaz.
+- `~/.mnemik` içinde okunabilir metin, SQLite verisi, kaynak yolları ve ayar dosyalarının yedekleri bulunur. Yedekler başka servislerin sırlarını da içerebilir. Klasörü paylaşmayın, Git’e eklemeyin ve erişimini sınırlayın. Hassas veri maskelemesi eksik kalabilir.
+- Ajanın gördüğü sonuçlar, otomatik eklenen metin, doğrudan yüklediğiniz dosyalar ve Obsidian eşitlemesi kendi hizmetlerinin kurallarına tabidir. Yerel indeksleme model çağırmaz. Modele ulaşan metin bağlam ve kota tüketebilir.
+
+[Arama, katmanlar ve kullanım ölçümü](ARCHITECTURE.md) · [Güncelleme, kaldırma ve kurtarma](STATE.md)
