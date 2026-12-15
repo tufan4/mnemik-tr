@@ -25,6 +25,7 @@ from mnemik.installer import (
 )
 from mnemik.mcp_server import MnemikMCPServer
 from mnemik.store import BrainStore
+from mnemik.takeout import import_takeout_path
 from mnemik.textnorm import build_fts_query, fold_tr, stem_token
 from mnemik.vault import (
     DASHBOARD_NAME,
@@ -310,6 +311,86 @@ class MnemikTests(unittest.TestCase):
         self.assertTrue(len(self.store.search_history("Obsidian entegrasyonu")) >= 1)
         captured = self.store.search_memories("UTF-8 kullan", kind="rule")
         self.assertEqual(len(captured), 1)
+
+    def test_takeout_json_html_time_gap_idempotency_and_digest(self) -> None:
+        # Outer folder intentionally contains 'Gemini' to ensure Arama/AI Modu are never misclassified
+        tdir = self.root / "Butun_Gemini_Verileri"
+        g_dir = tdir / "Takeout2" / "Etkinliğim" / "Gemini Uygulamaları"
+        a_dir = tdir / "Takeout2" / "Etkinliğim" / "AI Modu"
+        s_dir = tdir / "Takeout2" / "Etkinliğim" / "Arama"
+        h_dir = tdir / "Takeout4" / "Etkinliğim" / "Gemini Uygulamaları"
+        for d in (g_dir, a_dir, s_dir, h_dir):
+            d.mkdir(parents=True)
+
+        # Two Gemini turns 10 minutes apart, then a third turn 8 hours later -> must split into 2 segments
+        (g_dir / "Etkinliğim.json").write_text(
+            json.dumps([
+                {
+                    "header": "Gemini Uygulamaları",
+                    "title": "PLC ladder diyagrami nasil kurulur sorgusuna yanıt istendi",
+                    "time": "2026-11-10T08:00:00Z",
+                    "safeHtmlItem": [{"html": "<p>Harika bir soru! TIA Portal OB1 icinde NO kontak kullanin.</p>"}],
+                },
+                {
+                    "header": "Gemini Uygulamaları",
+                    "title": "Zamanlayici TON blogu ekle sorgusuna yanıt istendi",
+                    "time": "2026-11-10T08:10:00Z",
+                    "safeHtmlItem": [{"html": "<p>TON blogunu PT=T#5S ile ayarlayin. API key: sk-secret1234567890abcd</p>"}],
+                },
+                {
+                    "header": "Gemini Uygulamaları",
+                    "title": "Blender Eevee golge ayarlari sorgusuna yanıt istendi",
+                    "time": "2026-11-10T16:30:00Z",
+                    "safeHtmlItem": [{"html": "<p>Shadow pool boyutunu 512MB yapin.</p>"}],
+                },
+            ]),
+            encoding="utf-8",
+        )
+        (a_dir / "Etkinliğim.json").write_text(
+            json.dumps([
+                {
+                    "header": "AI Modu",
+                    "title": "50 mbps upload hizi",
+                    "time": "2026-11-12T06:00:00Z",
+                    "safeHtmlItem": [{"html": "<p><strong>İsteminiz:</strong><br>50 mbps VDSL upload limiti</p><p><strong>Arama'nın yanıtı:</strong><br>Genellikle 8-15 Mbps arasindadir.</p>"}],
+                }
+            ]),
+            encoding="utf-8",
+        )
+        (s_dir / "Etkinliğim.json").write_text(
+            json.dumps([
+                {"header": "Arama", "title": "Google Arama sayfasını ziyaret ettiniz", "time": "2026-11-11T10:00:00Z"},
+                {"header": "Arama", "title": "youtube araması yaptınız", "time": "2026-11-11T10:01:00Z"},
+                {"header": "Arama", "title": "davinci resolve python api araması yaptınız", "time": "2026-11-11T10:02:00Z"},
+                {"header": "Arama", "title": "davinci resolve fusion script araması yaptınız", "time": "2026-11-11T10:05:00Z"},
+                {"header": "Arama", "title": "davinci resolve render preset json araması yaptınız", "time": "2026-11-11T10:09:00Z"},
+            ]),
+            encoding="utf-8",
+        )
+        (h_dir / "Etkinliğim.html").write_text(
+            '<html><body><div class="outer-cell mdl-cell"><div class="mdl-grid">'
+            '<div class="header-cell"><p>Gemini Uygulamaları</p></div>'
+            '<div class="content-cell mdl-typography--body-1">Remotion root dosyasi hatasi sorgusuna yanıt istendi<br>'
+            '6 Ara 2026 12:42:26 GMT+03:00<br><p>Isimsiz suslu parantez dosyasini silin.</p></div>'
+            '</div></div></body></html>',
+            encoding="utf-8",
+        )
+
+        digest_dir = self.root / "digests"
+        r1 = import_takeout_path(self.store, tdir, gap_hours=6.0, digest_dir=digest_dir)
+        self.assertEqual(r1["indexed_by_source"]["gemini_web"], 3)
+        self.assertEqual(r1["indexed_by_source"]["google_ai_mode"], 1)
+        self.assertEqual(r1["indexed_by_source"]["google_search"], 1)
+        self.assertEqual(r1["segments_updated"], 5)
+        self.assertTrue((digest_dir / "digest_01.md").is_file())
+        self.assertNotIn("sk-secret1234567890abcd", (digest_dir / "digest_01.md").read_text(encoding="utf-8"))
+
+        # Second run must be 100% idempotent (0 updates)
+        r2 = import_takeout_path(self.store, tdir, gap_hours=6.0)
+        self.assertEqual(r2["segments_updated"], 0)
+        self.assertTrue(len(self.store.search_history("TIA Portal TON", source_client="gemini_web")) >= 1)
+        self.assertTrue(len(self.store.search_history("Remotion root", source_client="gemini_web")) >= 1)
+        self.assertTrue(len(self.store.search_history("davinci resolve fusion", source_client="google_search")) >= 1)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from .installer import (
 )
 from .mcp_server import MnemikMCPServer
 from .store import BrainStore
+from .takeout import import_takeout_path
 from .vault import export_all_memories_to_vault, sync_vault_to_store
 
 
@@ -100,6 +101,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_vault = sub.add_parser("vault", help="Çift yönlü Obsidian Kasasını yönet.")
     p_vault.add_argument("action", choices=["sync", "export", "register", "path"])
+
+    p_takeout = sub.add_parser(
+        "import-takeout",
+        help="Google Takeout (Gemini, AI Modu, Arama) verilerini artımlı olarak FTS5 geçmişine aktar.",
+    )
+    p_takeout.add_argument("path", help="Takeout dışa aktarımlarını içeren klasör, JSON, HTML veya ZIP yolu")
+    p_takeout.add_argument("--gap-hours", type=float, default=6.0, help="Konu segmenti bölme zaman boşluğu (saat, varsayılan: 6.0)")
+    p_takeout.add_argument("--digest-dir", default="", help="İsteğe bağlı 30-40 KB sıkıştırılmış özet paket klasörü")
 
     args = parser.parse_args(argv)
 
@@ -242,6 +251,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "sync":
             rep = sync_vault_to_store(store, cfg.vault_dir)
             _print_json({"vault_sync": rep, "vault_dir": str(cfg.vault_dir)})
+        return 0
+
+    if args.cmd == "import-takeout":
+        try:
+            rep = import_takeout_path(
+                store,
+                Path(args.path),
+                gap_hours=args.gap_hours,
+                digest_dir=Path(args.digest_dir) if args.digest_dir else None,
+            )
+        except FileNotFoundError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        _print_json({"takeout": rep, "stats": store.stats()})
         return 0
 
     return 0
